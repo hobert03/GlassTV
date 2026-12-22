@@ -1,83 +1,60 @@
-# BiliGlass
+# GlassTV
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Android%20TV%20%7C%20Android%205.0%2B-3DDC84.svg)](#四平台適配優先級與實測相容矩陣)
-[![ABIs](https://img.shields.io/badge/ABI-arm64--v8a%20%7C%20armeabi--v7a%20%7C%20x86__64-0A84FF.svg)](#四平台適配優先級與實測相容矩陣)
+> **Liquid Glass 風格 Android TV 多平台影音客戶端**  
+> 原 **BiliGlass** 正式更名升級專案，專為 RayNeo Pocket TV 2 及 S905 系列等低功耗 Android TV 電視盒深度優化。
 
-**BiliGlass** 是一款面向 **Android TV 大屏與隨身電視盒** 生態的第三方原生 Bilibili 客戶端，承接原版 `blbl` 刪庫後的大屏觀影需求，並以純 Jetpack Compose Foundation 深度重構介面、音訊管線與跨晶片相容引擎。
-
-> **專案定位**：主力為 **RayNeo Pocket TV 2（Amlogic S905X5M）** 度身訂造並重點傾斜優化，同時針對其他 Amlogic S905 系列盒仔作出專項適配，並兼顧 MediaTek 客廳大電視、舊款低配投影儀與 Android 手機／平板的通用相容性。
-
----
-
-## 一、視覺設計與架構取捨
-
-- **純 Jetpack Compose Foundation 手刻液態玻璃引擎（`LiquidGlassSurface.kt`）**：
-  - 視覺方向融合 Apple tvOS 26 液態玻璃美學與 `bdFun` 排版質感，但主介面與播放器**刻意不引入 Compose Material 3**，直接以最輕量的 `compose.ui` + `compose.foundation` + `compose.animation` 手刻折射邊框、焦點彈跳動畫與向量圖示，避免多餘框架開銷並確保遙控器 D-pad 焦點精準可控。
-- **三套內置視覺方案 ＋ 明暗主題一鍵熱切**（`設定 → 視覺與音效增強`）：
-  1. **淺色液態玻璃（Light Liquid Glass）**：通透珍珠霧面質感與柔和封面動態氛圍背景，適合日間或 AR 眼鏡觀影。
-  2. **深色液態玻璃（Dark Liquid Glass）**：低眩光夜幕霧銀玻璃，解決高亮度客廳大電視夜間刺眼問題。
-  3. **M3 實色省電（Material 3 Tonal）**：自動關閉所有玻璃高光、漸層描邊與模糊背景，改用純 Foundation 單次繪製的 M3 實色色調階層，兼作低階盒仔／舊投影儀的極速省電模式。
-  - 支援 **淺色 / 深色 / 跟隨系統** 即時切換，主介面、卡片與播放器 OSD 同步跟轉。
-- **務實的混合架構邊界**：
-  - 掃碼登入（`QrLoginActivity`）與直播播放（`LivePlayerActivity`）暫沿用原版 `blbl` 之 XML ViewBinding（因此目前仍保留 `material:1.12.0` 依賴，後續按需逐步收斂）。
+[![Platform](https://img.shields.io/badge/Platform-Android%20TV-3DDC84?logo=android&logoColor=white)](https://github.com/hobert03/GlassTV)
+[![UI](https://img.shields.io/badge/UI-Jetpack%20Compose%20for%20TV-4285F4)](https://github.com/hobert03/GlassTV)
+[![Player](https://img.shields.io/badge/Player-Media3%20ExoPlayer-FF6F00)](https://github.com/hobert03/GlassTV)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
 ---
 
-## 二、核心功能亮點
+## ✨ 核心特性
 
-### 1. 五合一磨砂玻璃播放器與原生「晶片與診斷」面板
-- 播放器右側整合 **音質 / 畫質 / 倍速與畫面 / 選集與推薦 / 晶片與診斷** 五合一液態玻璃抽屜，直出音軌編碼（`ec-3` / `fLaC` / `mp4a`）與實際碼率。
-- **原生「晶片與診斷」面板**：即時展示 SoC 平台、ABI、音軌 ID、採樣率／聲道數與當前掛載的底層解碼器名稱（如 `c2.*` / `FfmpegAudioRenderer`）。
-- **播片期間熱切換音訊解碼引擎**（免退出影片即時生效）：
-  - **內置 FFmpeg 軟解（全晶片最穩）**：以內置 `libffmpegJNI.so` 解碼杜比全景聲（`30250` E-AC-3 JOC）與 Hi-Res FLAC（`30251`），並對非多聲道功放環境（AR 眼鏡、藍牙耳機、手機、立體聲電視）執行 ITU-R BS.775 5.1/7.1 → 2.0 浮點下混，保留完整中置人聲與低頻。
-  - **自動（系統解碼優先 + FFmpeg 後備）**：優先調用系統硬件／MS12 解碼器，遇無授權或初始化失敗即自動無縫切換 FFmpeg。
-  - **僅系統硬件解碼 / HDMI 直通**：適合接駁支援杜比直通之 AV 功放或 eARC Soundbar。
+### 1. 雙核隔離架構（`BILI_ONLY` / `OMNI_CORE`）
+- **純淨 B 站模式（`BILI_ONLY`）**：完整保留原版 BiliGlass 體驗，零外站 `.so` 載入、零 WebView、跳過平台選擇頁並隱藏所有外站介面；完整維持 B 站原生杜比視界（Dolby Vision）、杜比全景聲（Dolby Atmos）、HDR 與彈幕播片鏈路。
+- **多平台模式（`OMNI_CORE`）**：透過輕量化三平台 Go Core 按需支援 **B 站、YouTube、抖音、紅果短劇**。每次冷啟動呈現 Liquid Glass 風格平台選擇頁；進入 B 站時依然零啟動外站核心。
 
-### 2. 跨晶片硬件自動探測與防卡頓保護（`ChipsetProfile.kt`）
-- 啟動自動探測 Qualcomm Snapdragon、MediaTek / Pentonic、Amlogic、Rockchip、Allwinner、NVIDIA Tegra、Exynos、Tensor、Kirin 及 x86 晶片之真實硬件解碼器。
-- **智能編碼與杜比視界（DV）策略**：
-  - 無 AV1 硬解之晶片自動跳過 AV1 防軟解掉幀；遇編碼報錯自動多級降級（`DV → HEVC → AVC → 降解析度`）。
-  - 杜比視界支援「自動檢測 / 強制關閉 / 強制開啟」：擁有完整硬件 DV 授權的電視／旗艦晶片可直出 B 站 `126 杜比視界`；U-Boot 鎖死 DV 的機型（如 Pocket TV 2）自動回落 4K HDR10 避免崩潰。
-- **低記憶體優化**：於 2–3 GB RAM 裝置自動限制圖片快取為 **≤ 22 MB（`RGB_565`）** 並縮緊播放器緩衝（15s/35s），防止 4K 播片觸發 OOM；高記憶體裝置自動放寬緩衝與快取。
+### 2. 雙軌播放器分流
+- **軌道 A（16:9 橫屏）**：B 站、YouTube 16:9 影片與紅果橫屏劇集復用 BiliGlass 橫屏播放器，外站自動隱藏無效控件並保留清晰度切換、倍速、字幕、外站評論與 100 集分段選集。
+- **軌道 B（9:16 豎屏）**：抖音、YouTube Shorts 與紅果豎屏短劇自動切換專屬豎屏沉浸式播放器，支援上下鍵連刷、右側液態玻璃旁觀態膠囊、評論抽屜、推薦佇列及遙控數字鍵直跳集數。
 
-### 3. 完整日常觀影體驗
-- **斷點續播**（同步歷史進度與雲端 `last_play_time`）、**自動連播下一 P / 相關推薦**、**可選無縫幀率匹配**（Android 11+）。
-- **全時長動態分段彈幕**：依播放時間自動追載後續 6 分鐘 Protobuf 彈幕分片，支援透明度／字號／顯示區域調整。
-- **bdFun 浮點 WSOLA 變速引擎**：`1.0x` 原樣直通、倍速播放消除 Sonic 金屬音失真。
-- **完整互動與多分類瀏覽**：點讚／投幣／收藏／稍後再看狀態即時同步；動態分區支援關注 **UP 主橫向篩選條**（新動態粉紅點置頂）；支援 **影片 / 番劇 / 直播 / UP 主** 四分類搜尋、即時聯想詞與 **`BV` / `av` 號直跳播放**；響應式網格同時適配大電視、平板與手機。
+### 3. 各平台專屬優化
+- **YouTube**：對齊 BiliGlass 風格的推薦首頁與作者主頁（Channel Page）、左側邊欄專屬 **Shorts** 直刷分頁、清晰度無縫續播與外站獨立搜尋。
+- **抖音**：首頁直接進入 9:16 沉浸式刷片流；內建極輕量區域網 `1111` 端口網頁匯入 Cookie 登入，避開電視端掃碼風控。
+- **紅果短劇**：劇院級 Hero Banner、Top 10 榜單與 4:5 海報網格；「追劇」與觀看歷史統一整合至「我的」分頁。
 
----
-
-## 三、平台適配優先級與實測相容矩陣
-
-| 適配層級 | 裝置 / 晶片平台 | 架構與系統 | 實測與優化狀態 |
-|---|---|---|---|
-| **核心主力** | **RayNeo Pocket TV 2**（Amlogic `S905X5M`） | `armeabi-v7a` · Android TV 14 (API 34) | ✅ 主力開發與重點優化平台；主介面、三套主題熱切、動態 UP 主分類、FFmpeg 杜比全景聲、WSOLA 變速與診斷鏈路均已實機驗證通過 |
-| **次級優化** | **Amlogic S905 系列盒仔**（如 `S905L3` / `Mali-450`） | `armeabi-v7a` · Android 9 | ✅ 針對同系架構與低記憶體環境提供輕量實底 M3 模式、22 MB `RGB_565` 快取與自動編碼降級 |
-| **通用相容驗證** | **TCL 客廳大電視**（MediaTek 平台） | `arm64-v8a` · Android TV | 🔄 基礎啟動、4K 排版與縮放已通過；深度雙杜比（DV/DA）與夜間深色主題持續實測中 |
-| **通用相容驗證** | **舊款投影儀**（HiSilicon `Hi3751v350/352`，2 GB RAM） | `armeabi-v7a` · Android 9 | 🔄 針對 2 GB 記憶體與低效能 GPU 啟用低 RAM 緩衝策略與 M3 實色省電模式相容驗證 |
+### 4. 低功耗電視盒效能與遙控紅線（Pocket TV 2 / S905 優化）
+- **零 GPU 即時模糊**：播片期間與平台選擇頁禁用 `RenderEffect` / `Modifier.blur`，僅以低清靜態封面疊加漸層實現氛圍光。
+- **單一 ExoPlayer 實例複用**：禁止雙解碼器預熱，切條／切集即時釋放舊 Session，搭配短影音快起播緩衝參數。
+- **輕量流暢模式**：預設開啟（可於設定頁切換），減少焦點移動時的排版重繪。
+- **WebView 按需懶啟動**：僅進入 YouTube 時啟動，低記憶體壓力自動釋放；抖音與紅果零 WebView。
+- **D-Pad 防誤觸**：350ms 切條冷卻、抽屜時間戳防誤關、長短按互斥與關閉覆蓋層後自動焦點還原。
 
 ---
 
-## 四、編譯與建置
+## 📦 下載與安裝
 
-### 環境需求
-- JDK 17（推薦 Android Studio JBR）
-- Android SDK (`compileSdk 36`, `targetSdk 34`, `minSdk 21`)
+請前往 [Releases](https://github.com/hobert03/GlassTV/releases) 頁面下載對應架構的瘦身安裝包（已啟用 R8 混淆與 ABI 分包）：
 
-### 建置指令
-```bash
-# 編譯通用四架構 Release APK（內含 arm64-v8a / armeabi-v7a / x86 / x86_64）
-./gradlew assembleRelease
-```
-產物位置：`app/build/outputs/apk/release/app-release.apk`
+| 檔案名稱 | 適用裝置 |
+| :--- | :--- |
+| `*-arm64-v8a-release.apk` | 大多數新款 64 位元 Android TV / 電視盒（如 RayNeo Pocket TV 2、S905X5M 等） |
+| `*-armeabi-v7a-release.apk` | 舊款 32 位元 Android TV / 電視盒 |
+
+### 從舊版 BiliGlass 遷移
+- 由於專案更名並更換包名為 `blbl.cat3399.glasstv`，安裝 **GlassTV** 後會與舊版 **BiliGlass** 並存。
+- 確認 GlassTV 登入與使用正常後，手動卸載舊版 BiliGlass 即可；後續版本更新將直接透過 `hobert03/GlassTV` 推送。
 
 ---
 
-## 五、開源授權與鳴謝
+## 🛠️ 技術棧
+- **語言與介面**：Kotlin、Jetpack Compose for TV
+- **媒體播放**：AndroidX Media3（ExoPlayer）
+- **外站核心**：精簡 Go Core（JNI `libmydouyin_core.so`，僅於 `OMNI_CORE` 外站模式載入）
 
-- 本專案採用 **[GNU General Public License v3.0 (GPL-3.0)](./LICENSE)** 開源授權。
-  - 任何修改、分發或衍生作品均須同樣以 GPL-3.0 開源並保留原始版權與變更聲明，禁止閉源套殼商用。
-- 第三方組件依賴、授權明細與上游鳴謝（包含 `blbl`、`QxTeak/bdFun`、Jellyfin Media3 FFmpeg、AndroidX Media3、Aerial TV 與 Inter 字體）請參閱 **[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)**。
-- **免責聲明**：本專案為第三方開源技術學習與大屏體驗改進客戶端，與 Bilibili（嗶哩嗶哩）官方無任何關聯；請遵守相關服務條款並支持正版內容。
+---
+
+## 📄 授權條款
+本專案採用 [GPL-3.0](LICENSE) 授權條款開源，僅供個人學習與技術交流使用。
