@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude core mode lock state so restore never carries over a locked core selection -->
+    <exclude domain="sharedpref" path="aerial_bili_prefs.xml" />
+</full-backup-content>

@@ -10,6 +10,7 @@ import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.WebCookieMaintainer
 import blbl.cat3399.player.hdr.HdrCompatEngine
 import blbl.cat3399.aerial.ui.AerialPrefs
+import blbl.cat3399.omni.OmniCoreManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,8 +30,13 @@ class BlblApp : Application() {
         )
         AppLog.i("BlblApp", "onCreate")
         BiliClient.init(this)
-        DeviceProfileEngine.init(this)
-        AerialPrefs.applyFirstRunDeviceDefaultsIfNeeded(this)
+        // Defer non-first-frame disk I/O & hardware probing off the main thread for faster cold start
+        appScope.launch {
+            runCatching { DeviceProfileEngine.init(this@BlblApp) }
+                .onFailure { AppLog.w("BlblApp", "DeviceProfile init failed", it) }
+            runCatching { AerialPrefs.applyFirstRunDeviceDefaultsIfNeeded(this@BlblApp) }
+                .onFailure { AppLog.w("BlblApp", "First-run defaults failed", it) }
+        }
         appScope.launch {
             runCatching { HdrCompatEngine.probeOnce(this@BlblApp) }
                 .onFailure { AppLog.w("BlblApp", "HDR probe failed", it) }
@@ -42,6 +48,13 @@ class BlblApp : Application() {
         appScope.launch {
             runCatching { ReplyEmotePanelRepository.warmup(this@BlblApp) }
                 .onFailure { AppLog.w("BlblApp", "reply emote warmup failed", it) }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (OmniCoreManager.isLoaded()) {
+            OmniCoreManager.trimMemory(level)
         }
     }
 

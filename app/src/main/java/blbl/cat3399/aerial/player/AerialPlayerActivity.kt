@@ -5,6 +5,7 @@ package blbl.cat3399.aerial.player
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -82,9 +83,11 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -129,6 +132,20 @@ import blbl.cat3399.feature.player.danmaku.DanmakuConfig
 import blbl.cat3399.feature.player.danmaku.DanmakuFontWeight
 import blbl.cat3399.feature.player.danmaku.DanmakuLaneDensity
 import blbl.cat3399.feature.player.danmaku.DanmakuView
+import blbl.cat3399.omni.DouyinQueueDrawer
+import blbl.cat3399.omni.HongguoEpisodeGridDrawer
+import blbl.cat3399.omni.OmniAmbientIntensity
+import blbl.cat3399.omni.OmniCapsuleAction
+import blbl.cat3399.omni.OmniComment
+import blbl.cat3399.omni.OmniCommentsDrawer
+import blbl.cat3399.omni.OmniCoreClient
+import blbl.cat3399.omni.OmniDrawerKind
+import blbl.cat3399.omni.OmniHistoryStore
+import blbl.cat3399.omni.OmniMediaItem
+import blbl.cat3399.omni.OmniQuality
+import blbl.cat3399.omni.OmniStaticAmbientBackdrop
+import blbl.cat3399.omni.OmniThreeStateHud
+import blbl.cat3399.omni.OmniVerticalCoverOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -164,8 +181,19 @@ class AerialPlayerActivity : ComponentActivity() {
         const val EXTRA_SEASON_ID = "season_id"
         const val EXTRA_TITLE = "title"
         const val EXTRA_OWNER_NAME = "owner_name"
+        const val EXTRA_AUTHOR_ID = "author_id"
         const val EXTRA_COVER = "cover"
         const val EXTRA_START_POS_SEC = "start_pos_sec"
+        const val EXTRA_SOURCE_MODE = "source_mode"
+        const val EXTRA_MEDIA_ID = "media_id"
+        const val EXTRA_IS_VERTICAL = "is_vertical"
+        const val EXTRA_OMNI_QUEUE_IDS = "omni_queue_ids"
+        const val EXTRA_OMNI_QUEUE_TITLES = "omni_queue_titles"
+        const val EXTRA_OMNI_QUEUE_AUTHORS = "omni_queue_authors"
+        const val EXTRA_OMNI_QUEUE_AUTHOR_IDS = "omni_queue_author_ids"
+        const val EXTRA_OMNI_QUEUE_COVERS = "omni_queue_covers"
+        const val EXTRA_OMNI_QUEUE_VERTICAL = "omni_queue_vertical"
+        const val EXTRA_OMNI_QUEUE_INDEX = "omni_queue_index"
     }
 
     private var onKeyHandler: ((KeyEvent) -> Boolean)? = null
@@ -174,6 +202,28 @@ class AerialPlayerActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Immersive.apply(this, true)
+
+        val initSourceMode = intent.getStringExtra(EXTRA_SOURCE_MODE).orEmpty().ifBlank { "bili" }
+        val initMediaId = intent.getStringExtra(EXTRA_MEDIA_ID).orEmpty()
+        val initIsVertical = intent.getBooleanExtra(EXTRA_IS_VERTICAL, false)
+        val qIds = intent.getStringArrayListExtra(EXTRA_OMNI_QUEUE_IDS).orEmpty()
+        val qTitles = intent.getStringArrayListExtra(EXTRA_OMNI_QUEUE_TITLES).orEmpty()
+        val qAuthors = intent.getStringArrayListExtra(EXTRA_OMNI_QUEUE_AUTHORS).orEmpty()
+        val qAuthorIds = intent.getStringArrayListExtra(EXTRA_OMNI_QUEUE_AUTHOR_IDS).orEmpty()
+        val qCovers = intent.getStringArrayListExtra(EXTRA_OMNI_QUEUE_COVERS).orEmpty()
+        val qVertical = intent.getBooleanArrayExtra(EXTRA_OMNI_QUEUE_VERTICAL)
+        val initOmniQueue = qIds.mapIndexed { idx, id ->
+            OmniMediaItem(
+                source = initSourceMode,
+                id = id,
+                title = qTitles.getOrElse(idx) { "" },
+                author = qAuthors.getOrElse(idx) { "" },
+                authorId = qAuthorIds.getOrElse(idx) { "" },
+                cover = qCovers.getOrElse(idx) { "" },
+                isVertical = qVertical?.getOrNull(idx) ?: initIsVertical,
+            )
+        }
+        val initOmniQueueIndex = intent.getIntExtra(EXTRA_OMNI_QUEUE_INDEX, 0)
 
         setContent {
             AerialPlayerScreen(
@@ -185,8 +235,14 @@ class AerialPlayerActivity : ComponentActivity() {
                 initSeasonId = intent.getLongExtra(EXTRA_SEASON_ID, 0L),
                 initTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty(),
                 initOwner = intent.getStringExtra(EXTRA_OWNER_NAME).orEmpty(),
+                initAuthorId = intent.getStringExtra(EXTRA_AUTHOR_ID).orEmpty(),
                 initCover = intent.getStringExtra(EXTRA_COVER).orEmpty(),
                 initStartPosSec = intent.getIntExtra(EXTRA_START_POS_SEC, 0),
+                initSourceMode = initSourceMode,
+                initMediaId = initMediaId,
+                initIsVertical = initIsVertical,
+                initOmniQueue = initOmniQueue,
+                initOmniQueueIndex = initOmniQueueIndex,
                 registerKeyHandler = { onKeyHandler = it },
                 onExit = { finish() },
             )
@@ -214,12 +270,58 @@ private fun AerialPlayerScreen(
     initSeasonId: Long,
     initTitle: String,
     initOwner: String,
+    initAuthorId: String = "",
     initCover: String,
     initStartPosSec: Int,
+    initSourceMode: String = "bili",
+    initMediaId: String = "",
+    initIsVertical: Boolean = false,
+    initOmniQueue: List<OmniMediaItem> = emptyList(),
+    initOmniQueueIndex: Int = 0,
     registerKeyHandler: (((KeyEvent) -> Boolean)?) -> Unit,
     onExit: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val omniClient = remember(activity) { OmniCoreClient(activity) }
+    val sourceMode = initSourceMode.ifBlank { "bili" }
+    val isOmni = sourceMode in listOf("youtube", "douyin", "hongguo")
+    var omniMediaId by remember { mutableStateOf(initMediaId) }
+    var omniAuthorId by remember { mutableStateOf(initAuthorId) }
+    var omniAuthorAvatar by remember { mutableStateOf("") }
+    var omniIsVertical by remember { mutableStateOf(initIsVertical || sourceMode == "douyin" || sourceMode == "hongguo") }
+    var omniQueueIndex by remember { mutableStateOf(initOmniQueueIndex.coerceIn(0, (initOmniQueue.size - 1).coerceAtLeast(0))) }
+    var activeOmniSessionId by remember { mutableStateOf<String?>(null) }
+    var omniEpisodes by remember { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var omniQualities by remember { mutableStateOf<List<OmniQuality>>(emptyList()) }
+    var selectedOmniQuality by remember { mutableStateOf("") }
+    var omniAutoNext by remember { mutableStateOf(AerialPrefs.isAutoPlayNextEnabled(activity)) }
+    val isShortVertical = sourceMode == "douyin" || sourceMode == "hongguo" || (sourceMode == "youtube" && omniIsVertical)
+    val isHongguo = sourceMode == "hongguo"
+    var onOmniEndedRef by remember { mutableStateOf<(() -> Unit)?>(null) }
+    // Phase 5 vertical state: generation token, first-frame cover, delayed spinner, 3-state HUD & drawers
+    var switchToken by remember { mutableLongStateOf(0L) }
+    var firstFrameRendered by remember { mutableStateOf(false) }
+    var showDelayedSpinner by remember { mutableStateOf(false) }
+    var omniAmbient by remember {
+        mutableStateOf(if (isHongguo) OmniAmbientIntensity.LOW else OmniAmbientIntensity.OFF)
+    }
+    var previewVisible by remember { mutableStateOf(true) }
+    var previewTick by remember { mutableLongStateOf(0L) }
+    var capsuleVisible by remember { mutableStateOf(false) }
+    var capsuleFocused by remember { mutableStateOf(false) }
+    var capsuleTick by remember { mutableLongStateOf(0L) }
+    var omniDrawer by remember { mutableStateOf(OmniDrawerKind.None) }
+    var drawerOpenedAtMs by remember { mutableLongStateOf(0L) }
+    var lastSwitchAtMs by remember { mutableLongStateOf(0L) }
+    var lastBackAtMs by remember { mutableLongStateOf(0L) }
+    var okLongFired by remember { mutableStateOf(false) }
+    var digitBuffer by remember { mutableStateOf("") }
+    var omniComments by remember { mutableStateOf<List<OmniComment>>(emptyList()) }
+    var omniCommentsCursor by remember { mutableStateOf("") }
+    var omniCommentsLoading by remember { mutableStateOf(false) }
+    var omniCommentsError by remember { mutableStateOf<String?>(null) }
+    val capsuleFirstFocus = remember { FocusRequester() }
+    val omniDrawerFocus = remember { FocusRequester() }
     val systemDark = isSystemInDarkTheme()
     LaunchedEffect(systemDark) {
         GlassPalette.applyTheme(AerialPrefs.getVisualStyle(activity), AerialPrefs.getThemeMode(activity), systemDark)
@@ -314,14 +416,17 @@ private fun AerialPlayerScreen(
             decoderMode = mode,
             enableWsola = AerialPrefs.isWsolaEnabled(activity),
         )
-        // Adaptive multi-chip LoadControl: prevent OOM on 2-3GB sticks while giving flagship phones/boxes smooth buffers
-        val loadControl = if (chipProfile.isLowRam) {
-            DefaultLoadControl.Builder()
+        // Adaptive multi-chip LoadControl: fast startup for short vertical feeds while keeping native Bilibili untouched
+        val loadControl = when {
+            isShortVertical -> DefaultLoadControl.Builder()
+                .setBufferDurationsMs(8_000, 20_000, 400, 1_200)
+                .setBackBuffer(6_000, false)
+                .build()
+            chipProfile.isLowRam -> DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 35_000, 1_500, 3_000)
                 .setBackBuffer(15_000, true)
                 .build()
-        } else {
-            DefaultLoadControl.Builder()
+            else -> DefaultLoadControl.Builder()
                 .setBufferDurationsMs(25_000, 50_000, 1_500, 3_000)
                 .setBackBuffer(30_000, true)
                 .build()
@@ -356,6 +461,7 @@ private fun AerialPlayerScreen(
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     fun reportProgress() {
+        if (isOmni) return
         val curAid = bundle?.aid ?: aid
         val curCid = bundle?.cid ?: cid
         val sec = (exoPlayer.currentPosition / 1000L).coerceAtLeast(0L)
@@ -452,6 +558,17 @@ private fun AerialPlayerScreen(
                     isPlaying = playing
                 }
 
+                override fun onRenderedFirstFrame() {
+                    firstFrameRendered = true
+                    showDelayedSpinner = false
+                }
+
+                override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    if (isOmni && videoSize.width > 0 && videoSize.height > videoSize.width && !omniIsVertical) {
+                        omniIsVertical = true
+                    }
+                }
+
                 override fun onPlaybackStateChanged(state: Int) {
                     if (state == Player.STATE_READY) {
                         loadingMsg = null
@@ -463,6 +580,8 @@ private fun AerialPlayerScreen(
                         }
                     } else if (state == Player.STATE_BUFFERING) {
                         loadingMsg = "緩衝中..."
+                    } else if (state == Player.STATE_ENDED && isOmni) {
+                        onOmniEndedRef?.invoke()
                     } else if (state == Player.STATE_ENDED &&
                         !AerialPrefs.isSingleLoopEnabled(activity) &&
                         AerialPrefs.isAutoPlayNextEnabled(activity)
@@ -733,12 +852,184 @@ private fun AerialPlayerScreen(
     }
     loadTargetRef = ::loadTarget
 
+    fun loadOmniTarget(target: OmniMediaItem, startPosSec: Int = 0, qualityOverride: String = selectedOmniQuality) {
+        val myToken = switchToken + 1L
+        switchToken = myToken
+        firstFrameRendered = false
+        showDelayedSpinner = false
+        val prevSession = activeOmniSessionId
+        val prevMediaId = omniMediaId
+        val prevPosSec = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
+        val prevDurSec = (exoPlayer.duration / 1000L).toInt().coerceAtLeast(0)
+        val prevItem = if (prevMediaId.isNotBlank()) {
+            OmniMediaItem(
+                source = sourceMode,
+                id = prevMediaId,
+                title = title,
+                author = owner,
+                authorId = omniAuthorId,
+                cover = cover,
+                durationSec = prevDurSec,
+                progressSec = prevPosSec,
+                isVertical = omniIsVertical,
+            )
+        } else null
+        activeOmniSessionId = null
+        if (!prevSession.isNullOrBlank()) {
+            scope.launch {
+                if (prevItem != null && prevPosSec > 0) {
+                    runCatching {
+                        omniClient.reportPlayProgress(prevSession, prevItem, prevPosSec, prevDurSec, finished = false, flush = true)
+                    }
+                }
+                runCatching { omniClient.closePlay(prevSession) }
+            }
+        }
+        omniMediaId = target.id
+        if (target.authorId.isNotBlank()) omniAuthorId = target.authorId
+        omniIsVertical = target.isVertical || sourceMode == "douyin" || sourceMode == "hongguo"
+        title = target.title
+        owner = target.author
+        cover = target.cover
+        runCatching { OmniHistoryStore.recordWatch(activity, target) }
+        drawerTab = null
+        omniDrawer = OmniDrawerKind.None
+        omniComments = emptyList()
+        omniCommentsCursor = ""
+        omniCommentsError = null
+        previewVisible = true
+        previewTick = SystemClock.uptimeMillis()
+        capsuleFocused = false
+        errorMsg = null
+        loadingMsg = "正在解析 ${sourceMode.uppercase()} 串流..."
+        resizeMode = if (omniIsVertical) AspectRatioFrameLayout.RESIZE_MODE_FIT else resizeMode
+
+        scope.launch {
+            runCatching { omniClient.play(sourceMode, target.id, qualityOverride) }
+                .onSuccess { session ->
+                    if (myToken != switchToken) {
+                        // Stale generation response: release its Go proxy buffer immediately
+                        if (session.sessionId.isNotBlank()) {
+                            runCatching { omniClient.closePlay(session.sessionId) }
+                        }
+                        return@onSuccess
+                    }
+                    activeOmniSessionId = session.sessionId
+                    if (session.author.isNotBlank() && owner.isBlank()) {
+                        owner = session.author
+                    }
+                    if (session.authorId.isNotBlank()) {
+                        omniAuthorId = session.authorId
+                    }
+                    if (session.authorAvatar.isNotBlank()) {
+                        omniAuthorAvatar = session.authorAvatar
+                    }
+                    if (session.episodes.isNotEmpty()) {
+                        omniEpisodes = session.episodes
+                    }
+                    if (session.qualities.isNotEmpty()) {
+                        omniQualities = session.qualities
+                    }
+                    if (session.isVertical) {
+                        omniIsVertical = true
+                    }
+                    if (session.streamUrl.isBlank()) {
+                        loadingMsg = null
+                        errorMsg = "未取得可播放串流位址"
+                        return@onSuccess
+                    }
+                    val httpFactory = DefaultHttpDataSource.Factory()
+                        .setAllowCrossProtocolRedirects(true)
+                        .apply {
+                            if (session.headers.isNotEmpty()) {
+                                setDefaultRequestProperties(session.headers)
+                            }
+                        }
+                    val isHls = session.streamType.equals("hls", ignoreCase = true) ||
+                        session.streamUrl.contains(".m3u8", ignoreCase = true)
+                    val videoUri = Uri.parse(session.streamUrl)
+                    val vSrc = if (isHls) {
+                        HlsMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(videoUri))
+                    } else {
+                        ProgressiveMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(videoUri))
+                    }
+                    val mediaSource = if (session.audioUrl.isNotBlank()) {
+                        val aSrc = ProgressiveMediaSource.Factory(httpFactory)
+                            .createMediaSource(MediaItem.fromUri(Uri.parse(session.audioUrl)))
+                        MergingMediaSource(true, vSrc, aSrc)
+                    } else {
+                        vSrc
+                    }
+                    loadingMsg = null
+                    errorMsg = null
+                    exoPlayer.setMediaSource(mediaSource)
+                    exoPlayer.prepare()
+                    if (startPosSec > 0) exoPlayer.seekTo(startPosSec * 1000L)
+                    exoPlayer.setPlaybackSpeed(speed)
+                    exoPlayer.playWhenReady = true
+                }
+                .onFailure { err ->
+                    if (myToken != switchToken) return@onFailure
+                    loadingMsg = null
+                    errorMsg = "載入播放位址失敗：${err.message}"
+                }
+        }
+    }
+
+    fun switchOmniQueue(delta: Int) {
+        if (!isOmni || initOmniQueue.size <= 1) return
+        val nextIdx = (omniQueueIndex + delta).coerceIn(0, initOmniQueue.lastIndex)
+        if (nextIdx == omniQueueIndex) {
+            showToast(if (delta > 0) "已經是最後一集" else "已經是第一集")
+            return
+        }
+        omniQueueIndex = nextIdx
+        val target = initOmniQueue[nextIdx]
+        showToast("切換：${target.title.ifBlank { "${nextIdx + 1}/${initOmniQueue.size}" }}")
+        loadOmniTarget(target, startPosSec = 0)
+    }
+
+    onOmniEndedRef = {
+        if (omniAutoNext) {
+            if (isHongguo && omniEpisodes.size > 1) {
+                val curEpIdx = omniEpisodes.indexOfFirst { it.id == omniMediaId }
+                if (curEpIdx in 0 until omniEpisodes.lastIndex) {
+                    val nextEp = omniEpisodes[curEpIdx + 1]
+                    showToast("自動連播：${nextEp.title.ifBlank { "第 ${curEpIdx + 2} 集" }}")
+                    loadOmniTarget(
+                        nextEp.copy(
+                            author = owner.ifBlank { nextEp.author },
+                            cover = cover.ifBlank { nextEp.cover },
+                            isVertical = true,
+                        ),
+                        startPosSec = 0,
+                    )
+                } else {
+                    switchOmniQueue(+1)
+                }
+            } else if (initOmniQueue.size > 1) {
+                switchOmniQueue(+1)
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         attachListeners(exoPlayer)
-        loadTarget(bvid, aid, cid, epId, seasonId, title, owner, cover, initStartPosSec)
+        if (isOmni) {
+            val initial = initOmniQueue.getOrNull(omniQueueIndex)
+                ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
+            loadOmniTarget(initial, startPosSec = initStartPosSec)
+        } else {
+            loadTarget(bvid, aid, cid, epId, seasonId, title, owner, cover, initStartPosSec)
+        }
         onDispose {
             registerKeyHandler(null)
             reportProgress()
+            val pendingSession = activeOmniSessionId
+            activeOmniSessionId = null
+            if (!pendingSession.isNullOrBlank()) {
+                scope.launch { runCatching { omniClient.closePlay(pendingSession) } }
+            }
             exoPlayer.release()
         }
     }
@@ -795,9 +1086,256 @@ private fun AerialPlayerScreen(
         }
     }
 
-    // Ergonomic TV Remote D-pad key routing
-    LaunchedEffect(osdVisible, drawerTab, isPlaying) {
+    fun loadOmniComments(reset: Boolean) {
+        if (!isOmni || omniMediaId.isBlank() || omniCommentsLoading) return
+        if (!reset && omniCommentsCursor.isBlank()) return
+        val myToken = switchToken
+        val mediaSnap = omniMediaId
+        val cursor = if (reset) "" else omniCommentsCursor
+        omniCommentsLoading = true
+        if (reset) {
+            omniComments = emptyList()
+            omniCommentsError = null
+        }
+        scope.launch {
+            runCatching { omniClient.getComments(sourceMode, mediaSnap, cursor) }
+                .onSuccess { (list, next) ->
+                    if (myToken != switchToken || mediaSnap != omniMediaId) return@onSuccess
+                    omniComments = if (reset) list else (omniComments + list).distinctBy { it.id }
+                    omniCommentsCursor = next
+                    omniCommentsError = null
+                }
+                .onFailure { err ->
+                    if (myToken != switchToken || mediaSnap != omniMediaId) return@onFailure
+                    if (reset) omniCommentsError = err.message ?: "評論載入失敗"
+                }
+            if (myToken == switchToken) {
+                omniCommentsLoading = false
+            }
+        }
+    }
+
+    fun openOmniDrawer(kind: OmniDrawerKind) {
+        drawerOpenedAtMs = SystemClock.uptimeMillis()
+        omniDrawer = kind
+        capsuleFocused = false
+        if (kind == OmniDrawerKind.Comments && omniComments.isEmpty()) {
+            loadOmniComments(reset = true)
+        }
+    }
+
+    fun closeOmniDrawer() {
+        // Focus restoration rule: request focus back BEFORE hiding drawer
+        if (capsuleVisible || !isPlaying) {
+            runCatching { capsuleFirstFocus.requestFocus() }
+        }
+        omniDrawer = OmniDrawerKind.None
+    }
+
+    LaunchedEffect(isShortVertical, firstFrameRendered, switchToken) {
+        if (!isShortVertical || firstFrameRendered) {
+            showDelayedSpinner = false
+            return@LaunchedEffect
+        }
+        delay(1000L)
+        if (!firstFrameRendered) showDelayedSpinner = true
+    }
+
+    LaunchedEffect(previewTick, isPlaying) {
+        if (isShortVertical && previewVisible && isPlaying) {
+            delay(4500L)
+            previewVisible = false
+        }
+    }
+
+    LaunchedEffect(capsuleVisible, capsuleFocused, capsuleTick, omniDrawer, isPlaying) {
+        if (isShortVertical && capsuleVisible && omniDrawer == OmniDrawerKind.None && isPlaying) {
+            delay(5000L)
+            capsuleVisible = false
+            capsuleFocused = false
+        }
+    }
+
+    LaunchedEffect(omniDrawer) {
+        if (isShortVertical && omniDrawer != OmniDrawerKind.None) {
+            delay(100L)
+            runCatching { omniDrawerFocus.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(capsuleFocused) {
+        if (isShortVertical && capsuleFocused && omniDrawer == OmniDrawerKind.None) {
+            delay(80L)
+            runCatching { capsuleFirstFocus.requestFocus() }
+        }
+    }
+
+    // Ergonomic TV Remote D-pad key routing (with Phase 5 anti-misclick 4 principles for vertical modes)
+    LaunchedEffect(osdVisible, drawerTab, isPlaying, omniDrawer, capsuleVisible, capsuleFocused, digitBuffer) {
         registerKeyHandler { event ->
+            if (isShortVertical) {
+                val now = SystemClock.uptimeMillis()
+                // Anti-passthrough for BACK / ESCAPE / BUTTON_B when a drawer is open
+                if (event.keyCode == KeyEvent.KEYCODE_BACK ||
+                    event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                    event.keyCode == KeyEvent.KEYCODE_BUTTON_B
+                ) {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        if (digitBuffer.isNotBlank()) {
+                            digitBuffer = ""
+                            return@registerKeyHandler true
+                        }
+                        if (omniDrawer != OmniDrawerKind.None) {
+                            if (event.downTime >= drawerOpenedAtMs && event.repeatCount == 0) {
+                                closeOmniDrawer()
+                            }
+                            return@registerKeyHandler true
+                        }
+                        if (capsuleVisible || capsuleFocused) {
+                            capsuleVisible = false
+                            capsuleFocused = false
+                            return@registerKeyHandler true
+                        }
+                        if (event.repeatCount == 0) {
+                            if (now - lastBackAtMs <= 2000L) {
+                                onExit()
+                            } else {
+                                lastBackAtMs = now
+                                showToast("再按一次返回退出")
+                            }
+                        }
+                        return@registerKeyHandler true
+                    }
+                    return@registerKeyHandler false
+                }
+
+                // Digit input for Hongguo quick episode jump
+                if (isHongguo && event.action == KeyEvent.ACTION_DOWN && event.keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
+                    val d = event.keyCode - KeyEvent.KEYCODE_0
+                    digitBuffer = (digitBuffer + d).take(4)
+                    showToast("跳轉集數：$digitBuffer（按 OK 確認）")
+                    return@registerKeyHandler true
+                }
+
+                // OK short vs long press separation (short fires on ACTION_UP!)
+                if (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (omniDrawer == OmniDrawerKind.None && !capsuleFocused) {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            if (event.repeatCount == 0) {
+                                okLongFired = false
+                            } else if (!okLongFired) {
+                                okLongFired = true
+                                capsuleVisible = true
+                                capsuleFocused = true
+                                capsuleTick = now
+                            }
+                            return@registerKeyHandler true
+                        } else if (event.action == KeyEvent.ACTION_UP) {
+                            if (!okLongFired && !event.isCanceled) {
+                                val epNum = digitBuffer.toIntOrNull()
+                                if (isHongguo && epNum != null && epNum in 1..omniEpisodes.size) {
+                                    digitBuffer = ""
+                                    val target = omniEpisodes[epNum - 1]
+                                    loadOmniTarget(
+                                        target.copy(
+                                            author = owner.ifBlank { target.author },
+                                            cover = cover.ifBlank { target.cover },
+                                            isVertical = true,
+                                        ),
+                                        startPosSec = 0,
+                                    )
+                                } else {
+                                    digitBuffer = ""
+                                    if (exoPlayer.isPlaying) {
+                                        exoPlayer.pause()
+                                    } else {
+                                        exoPlayer.play()
+                                    }
+                                    previewVisible = true
+                                    previewTick = now
+                                }
+                            }
+                            return@registerKeyHandler true
+                        }
+                    }
+                    return@registerKeyHandler false
+                }
+
+                if (event.action != KeyEvent.ACTION_DOWN) return@registerKeyHandler false
+
+                // Let focused capsule or drawers handle their own internal D-pad navigation
+                if (omniDrawer != OmniDrawerKind.None) {
+                    if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT && omniDrawer == OmniDrawerKind.Comments) {
+                        closeOmniDrawer()
+                        return@registerKeyHandler true
+                    }
+                    return@registerKeyHandler false
+                }
+
+                if (event.keyCode == KeyEvent.KEYCODE_MENU) {
+                    capsuleVisible = true
+                    capsuleFocused = true
+                    capsuleTick = now
+                    return@registerKeyHandler true
+                }
+
+                if (capsuleFocused) {
+                    capsuleTick = now
+                    if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                        capsuleFocused = false
+                        return@registerKeyHandler true
+                    }
+                    return@registerKeyHandler false
+                }
+
+                return@registerKeyHandler when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (event.repeatCount > 0 || now - lastSwitchAtMs < 350L) return@registerKeyHandler true
+                        lastSwitchAtMs = now
+                        val delta = if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) +1 else -1
+                        if (isHongguo && omniEpisodes.size > 1) {
+                            val curIdx = omniEpisodes.indexOfFirst { it.id == omniMediaId }
+                            val nextIdx = (curIdx + delta).coerceIn(0, omniEpisodes.lastIndex)
+                            if (nextIdx == curIdx) {
+                                showToast(if (delta > 0) "已經是最後一集" else "已是第一集")
+                            } else {
+                                val nextEp = omniEpisodes[nextIdx]
+                                loadOmniTarget(
+                                    nextEp.copy(
+                                        author = owner.ifBlank { nextEp.author },
+                                        cover = cover.ifBlank { nextEp.cover },
+                                        isVertical = true,
+                                    ),
+                                    startPosSec = 0,
+                                )
+                            }
+                        } else {
+                            switchOmniQueue(delta)
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (!isPlaying || capsuleVisible) {
+                            capsuleVisible = true
+                            capsuleFocused = true
+                            capsuleTick = now
+                        } else {
+                            seekRelative(if (isHongguo) 10_000L else 5_000L)
+                            previewVisible = true
+                            previewTick = now
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        seekRelative(if (isHongguo) -10_000L else -5_000L)
+                        previewVisible = true
+                        previewTick = now
+                        true
+                    }
+                    else -> false
+                }
+            }
+
             if (event.action != KeyEvent.ACTION_DOWN) return@registerKeyHandler false
             osdInteractionTick = System.currentTimeMillis()
             when (event.keyCode) {
@@ -821,6 +1359,12 @@ private fun AerialPlayerScreen(
                 KeyEvent.KEYCODE_MENU -> {
                     if (drawerTab != null) {
                         drawerTab = null
+                    } else if (isHongguo) {
+                        osdVisible = true
+                        drawerTab = PlayerDrawerTab.Parts
+                    } else if (isOmni) {
+                        osdVisible = true
+                        drawerTab = PlayerDrawerTab.Comments
                     } else {
                         osdVisible = true
                         drawerTab = PlayerDrawerTab.Audio
@@ -862,7 +1406,15 @@ private fun AerialPlayerScreen(
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     if (!osdVisible && drawerTab == null) {
-                        seekRelative(10_000L)
+                        if (isHongguo) {
+                            osdVisible = true
+                            drawerTab = PlayerDrawerTab.Parts
+                        } else if (sourceMode == "douyin") {
+                            osdVisible = true
+                            drawerTab = PlayerDrawerTab.Comments
+                        } else {
+                            seekRelative(10_000L)
+                        }
                         true
                     } else {
                         false
@@ -870,7 +1422,11 @@ private fun AerialPlayerScreen(
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
                     if (!osdVisible && drawerTab == null) {
-                        osdVisible = true
+                        if (isOmni && initOmniQueue.size > 1) {
+                            switchOmniQueue(+1)
+                        } else {
+                            osdVisible = true
+                        }
                         true
                     } else {
                         false
@@ -878,8 +1434,12 @@ private fun AerialPlayerScreen(
                 }
                 KeyEvent.KEYCODE_DPAD_UP -> {
                     if (!osdVisible && drawerTab == null) {
-                        osdVisible = true
-                        drawerTab = PlayerDrawerTab.Audio
+                        if (isOmni && initOmniQueue.size > 1) {
+                            switchOmniQueue(-1)
+                        } else {
+                            osdVisible = true
+                            drawerTab = PlayerDrawerTab.Audio
+                        }
                         true
                     } else {
                         false
@@ -921,7 +1481,16 @@ private fun AerialPlayerScreen(
                 )
             },
     ) {
-        // 1. Hardware Video Surface
+        // 0. Zero-GPU-blur static ambient glow for 9:16 vertical videos (Douyin default OFF, Hongguo default LOW)
+        if (isShortVertical && omniAmbient.alpha > 0f) {
+            OmniStaticAmbientBackdrop(
+                coverUrl = cover,
+                intensity = omniAmbient.alpha,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // 1. Hardware Video Surface (single ExoPlayer instance reused)
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -938,31 +1507,238 @@ private fun AerialPlayerScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 2. Bilibili Protobuf Danmaku Overlay (multi-segment, live configurable)
-        AndroidView(
-            factory = { ctx ->
-                DanmakuView(ctx).apply {
-                    setPositionProvider { exoPlayer.currentPosition }
-                    setIsPlayingProvider { exoPlayer.isPlaying }
-                    setPlaybackSpeedProvider { exoPlayer.playbackParameters.speed }
-                    setConfigProvider {
-                        DanmakuConfig(
-                            enabled = danmakuEnabled,
-                            opacity = dmOpacity,
-                            textSizeSp = dmFontSp,
-                            fontWeight = DanmakuFontWeight.Bold,
-                            strokeWidthPx = 4,
-                            speedLevel = 4,
-                            area = dmArea,
-                            laneDensity = DanmakuLaneDensity.Standard,
-                            showHighLikeIcon = true,
-                        )
+        // 2. Bilibili Protobuf Danmaku Overlay (only for native Bilibili playback)
+        if (!isOmni) {
+            AndroidView(
+                factory = { ctx ->
+                    DanmakuView(ctx).apply {
+                        setPositionProvider { exoPlayer.currentPosition }
+                        setIsPlayingProvider { exoPlayer.isPlaying }
+                        setPlaybackSpeedProvider { exoPlayer.playbackParameters.speed }
+                        setConfigProvider {
+                            DanmakuConfig(
+                                enabled = danmakuEnabled,
+                                opacity = dmOpacity,
+                                textSizeSp = dmFontSp,
+                                fontWeight = DanmakuFontWeight.Bold,
+                                strokeWidthPx = 4,
+                                speedLevel = 4,
+                                area = dmArea,
+                                laneDensity = DanmakuLaneDensity.Standard,
+                                showHighLikeIcon = true,
+                            )
+                        }
+                        danmakuViewRef = this
                     }
-                    danmakuViewRef = this
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // 2b. Phase 5 dedicated 9:16 vertical cover, 3-state HUD & drawers (Douyin / Hongguo)
+        if (isShortVertical) {
+            val curEpIdx = if (isHongguo) omniEpisodes.indexOfFirst { it.id == omniMediaId } else -1
+            val epLabel = if (isHongguo && curEpIdx >= 0) "第 ${curEpIdx + 1} 集" else null
+            val epBadgeText = if (isHongguo && omniEpisodes.isNotEmpty() && curEpIdx >= 0) {
+                "第 ${curEpIdx + 1} 集 / 共 ${omniEpisodes.size} 集"
+            } else {
+                null
+            }
+
+            OmniVerticalCoverOverlay(
+                coverUrl = cover,
+                isHongguo = isHongguo,
+                episodeLabel = epLabel,
+                showCover = !firstFrameRendered && errorMsg == null,
+                showDelayedSpinner = showDelayedSpinner,
+            )
+
+            val capsuleActions = buildList {
+                if (isHongguo) {
+                    add(
+                        OmniCapsuleAction("eps", GlassIcon.List, "選集", accent = Color(0xFFFF4D4F)) {
+                            openOmniDrawer(OmniDrawerKind.Episodes)
+                        },
+                    )
+                } else {
+                    add(
+                        OmniCapsuleAction(
+                            "play",
+                            if (isPlaying) GlassIcon.Pause else GlassIcon.Play,
+                            if (isPlaying) "暫停" else "播放",
+                        ) {
+                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            capsuleTick = SystemClock.uptimeMillis()
+                        },
+                    )
                 }
-            },
-            modifier = Modifier.fillMaxSize(),
-        )
+                if (omniAuthorId.isNotBlank() || owner.isNotBlank()) {
+                    add(
+                        OmniCapsuleAction("author", GlassIcon.Person, "作者") {
+                            val pendingSession = activeOmniSessionId
+                            activeOmniSessionId = null
+                            if (!pendingSession.isNullOrBlank()) {
+                                scope.launch { runCatching { omniClient.closePlay(pendingSession) } }
+                            }
+                            exoPlayer.pause()
+                            val intent = Intent(activity, AerialMainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_MODE, sourceMode)
+                                putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_ID, omniAuthorId)
+                                putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_NAME, owner)
+                                if (omniAuthorAvatar.isNotBlank()) {
+                                    putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_AVATAR, omniAuthorAvatar)
+                                }
+                            }
+                            activity.startActivity(intent)
+                            onExit()
+                        },
+                    )
+                }
+                add(
+                    OmniCapsuleAction("comments", GlassIcon.Subtitle, "評論") {
+                        openOmniDrawer(OmniDrawerKind.Comments)
+                    },
+                )
+                if (!isHongguo && initOmniQueue.size > 1) {
+                    add(
+                        OmniCapsuleAction("queue", GlassIcon.List, "佇列") {
+                            openOmniDrawer(OmniDrawerKind.Queue)
+                        },
+                    )
+                }
+                if (sourceMode == "youtube" && omniQualities.isNotEmpty()) {
+                    val activeLabel = omniQualities.firstOrNull { it.id == selectedOmniQuality || (selectedOmniQuality.isBlank() && it.active) }?.label
+                        ?: selectedOmniQuality.ifBlank { "畫質" }
+                    add(
+                        OmniCapsuleAction(
+                            "quality",
+                            GlassIcon.Quality,
+                            activeLabel,
+                            active = selectedOmniQuality.isNotBlank(),
+                            accent = GlassPalette.Accent,
+                        ) {
+                            val idx = omniQualities.indexOfFirst { it.id == selectedOmniQuality }.let { if (it < 0) 0 else it }
+                            val nextQ = omniQualities[(idx + 1) % omniQualities.size]
+                            val savedPos = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
+                            selectedOmniQuality = nextQ.id
+                            showToast("切換清晰度：${nextQ.label}")
+                            val cur = initOmniQueue.getOrNull(omniQueueIndex)
+                                ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
+                            loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = nextQ.id)
+                            capsuleTick = SystemClock.uptimeMillis()
+                        },
+                    )
+                }
+                add(
+                    OmniCapsuleAction(
+                        "speed",
+                        GlassIcon.Speed,
+                        "${speed}x",
+                        active = speed != 1.0f,
+                        accent = GlassPalette.Accent,
+                    ) {
+                        val nextSpeed = when {
+                            speed < 1.25f -> 1.25f
+                            speed < 1.5f -> 1.5f
+                            speed < 2.0f -> 2.0f
+                            else -> 1.0f
+                        }
+                        speed = nextSpeed
+                        exoPlayer.setPlaybackSpeed(nextSpeed)
+                        showToast("倍速：${nextSpeed}x")
+                        capsuleTick = SystemClock.uptimeMillis()
+                    },
+                )
+                add(
+                    OmniCapsuleAction(
+                        "ambient",
+                        GlassIcon.Settings,
+                        "氛圍${omniAmbient.label}",
+                        active = omniAmbient != OmniAmbientIntensity.OFF,
+                        accent = GlassPalette.Accent,
+                    ) {
+                        omniAmbient = omniAmbient.next()
+                        showToast("氛圍光：${omniAmbient.label}")
+                        capsuleTick = SystemClock.uptimeMillis()
+                    },
+                )
+                add(
+                    OmniCapsuleAction(
+                        "autonext",
+                        GlassIcon.SkipNext,
+                        if (omniAutoNext) "連播開" else "連播關",
+                        active = omniAutoNext,
+                        accent = GlassPalette.Green,
+                    ) {
+                        omniAutoNext = !omniAutoNext
+                        showToast(if (omniAutoNext) "已開啟自動連播" else "已關閉自動連播")
+                        capsuleTick = SystemClock.uptimeMillis()
+                    },
+                )
+            }
+
+            OmniThreeStateHud(
+                isHongguo = isHongguo,
+                title = title,
+                author = owner,
+                episodeBadge = epBadgeText,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                isPlaying = isPlaying,
+                previewVisible = previewVisible && omniDrawer == OmniDrawerKind.None,
+                capsuleVisible = capsuleVisible && omniDrawer == OmniDrawerKind.None,
+                capsuleFocused = capsuleFocused,
+                actions = capsuleActions,
+                capsuleFirstFocus = capsuleFirstFocus,
+            )
+
+            OmniCommentsDrawer(
+                visible = omniDrawer == OmniDrawerKind.Comments,
+                comments = omniComments,
+                loading = omniCommentsLoading,
+                errorMsg = omniCommentsError,
+                onLoadMore = { loadOmniComments(reset = false) },
+                onClose = { closeOmniDrawer() },
+                initialFocus = omniDrawerFocus,
+            )
+
+            if (isHongguo) {
+                HongguoEpisodeGridDrawer(
+                    visible = omniDrawer == OmniDrawerKind.Episodes,
+                    dramaTitle = title.ifBlank { "紅果短劇" },
+                    episodes = omniEpisodes,
+                    currentEpisodeId = omniMediaId,
+                    digitBuffer = digitBuffer,
+                    onSelectEpisode = { ep, _ ->
+                        closeOmniDrawer()
+                        loadOmniTarget(
+                            ep.copy(
+                                author = owner.ifBlank { ep.author },
+                                cover = cover.ifBlank { ep.cover },
+                                isVertical = true,
+                            ),
+                            startPosSec = 0,
+                        )
+                    },
+                    onClose = { closeOmniDrawer() },
+                    initialFocus = omniDrawerFocus,
+                )
+            } else {
+                DouyinQueueDrawer(
+                    visible = omniDrawer == OmniDrawerKind.Queue,
+                    queue = initOmniQueue,
+                    currentIndex = omniQueueIndex,
+                    onSelectIndex = { idx ->
+                        closeOmniDrawer()
+                        omniQueueIndex = idx
+                        loadOmniTarget(initOmniQueue[idx], startPosSec = 0)
+                    },
+                    onClose = { closeOmniDrawer() },
+                    initialFocus = omniDrawerFocus,
+                )
+            }
+        }
 
         // 3. Loading / Error Card
         val err = errorMsg
@@ -981,15 +1757,25 @@ private fun AerialPlayerScreen(
                 ) {
                     BasicText(err, style = GlassType.Body)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        GlassPillButton(
-                            text = "切換 FFmpeg 重試",
-                            accentColor = GlassPalette.DolbyGold,
-                            onClick = { switchDecoderModeLive(DolbyDecoderMode.PREFER_FFMPEG) },
-                        )
+                        if (!isOmni) {
+                            GlassPillButton(
+                                text = "切換 FFmpeg 重試",
+                                accentColor = GlassPalette.DolbyGold,
+                                onClick = { switchDecoderModeLive(DolbyDecoderMode.PREFER_FFMPEG) },
+                            )
+                        }
                         GlassPillButton(
                             text = "重新載入",
                             accentColor = GlassPalette.Accent,
-                            onClick = { loadTarget(bvid, aid, cid, epId, seasonId, title, owner, cover) },
+                            onClick = {
+                                if (isOmni) {
+                                    val cur = initOmniQueue.getOrNull(omniQueueIndex)
+                                        ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
+                                    loadOmniTarget(cur, startPosSec = 0)
+                                } else {
+                                    loadTarget(bvid, aid, cid, epId, seasonId, title, owner, cover)
+                                }
+                            },
                         )
                         GlassPillButton(text = "返回", onClick = onExit)
                     }
@@ -1104,10 +1890,48 @@ private fun AerialPlayerScreen(
                                 )
                                 if (owner.isNotBlank()) {
                                     val ownerMid = bundle?.ownerMid ?: 0L
-                                    val ownerFace = bundle?.ownerFace
+                                    val ownerFace = if (isOmni) omniAuthorAvatar.takeIf { it.isNotBlank() } else bundle?.ownerFace
                                     val ownerInteraction = remember { MutableInteractionSource() }
                                     val ownerFocused by ownerInteraction.collectIsFocusedAsState()
-                                    val canOpenUp = ownerMid > 0L
+                                    val canOpenUp = if (isOmni) {
+                                        omniAuthorId.isNotBlank() || owner.isNotBlank()
+                                    } else {
+                                        ownerMid > 0L
+                                    }
+                                    fun openAuthorSpace() {
+                                        if (isOmni) {
+                                            val pendingSession = activeOmniSessionId
+                                            activeOmniSessionId = null
+                                            if (!pendingSession.isNullOrBlank()) {
+                                                scope.launch { runCatching { omniClient.closePlay(pendingSession) } }
+                                            }
+                                            exoPlayer.pause()
+                                            val intent = Intent(activity, AerialMainActivity::class.java).apply {
+                                                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                                putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_MODE, sourceMode)
+                                                putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_ID, omniAuthorId)
+                                                putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_NAME, owner)
+                                                if (omniAuthorAvatar.isNotBlank()) {
+                                                    putExtra(AerialMainActivity.EXTRA_OPEN_OMNI_CHANNEL_AVATAR, omniAuthorAvatar)
+                                                }
+                                            }
+                                            activity.startActivity(intent)
+                                            onExit()
+                                        } else {
+                                            reportProgress()
+                                            exoPlayer.pause()
+                                            val intent = Intent(activity, AerialMainActivity::class.java).apply {
+                                                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                                putExtra(AerialMainActivity.EXTRA_OPEN_UP_MID, ownerMid)
+                                                putExtra(AerialMainActivity.EXTRA_OPEN_UP_NAME, owner)
+                                                if (!ownerFace.isNullOrBlank()) {
+                                                    putExtra(AerialMainActivity.EXTRA_OPEN_UP_FACE, ownerFace)
+                                                }
+                                            }
+                                            activity.startActivity(intent)
+                                            onExit()
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .then(
@@ -1123,36 +1947,14 @@ private fun AerialPlayerScreen(
                                                             if (ev.type == KeyEventType.KeyDown &&
                                                                 (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
                                                             ) {
-                                                                reportProgress()
-                                                                exoPlayer.pause()
-                                                                val intent = Intent(activity, AerialMainActivity::class.java).apply {
-                                                                    flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                                                    putExtra(AerialMainActivity.EXTRA_OPEN_UP_MID, ownerMid)
-                                                                    putExtra(AerialMainActivity.EXTRA_OPEN_UP_NAME, owner)
-                                                                    if (!ownerFace.isNullOrBlank()) {
-                                                                        putExtra(AerialMainActivity.EXTRA_OPEN_UP_FACE, ownerFace)
-                                                                    }
-                                                                }
-                                                                activity.startActivity(intent)
-                                                                onExit()
+                                                                openAuthorSpace()
                                                                 true
                                                             } else {
                                                                 false
                                                             }
                                                         }
                                                         .clickable(interactionSource = ownerInteraction, indication = null) {
-                                                            reportProgress()
-                                                            exoPlayer.pause()
-                                                            val intent = Intent(activity, AerialMainActivity::class.java).apply {
-                                                                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                                                                putExtra(AerialMainActivity.EXTRA_OPEN_UP_MID, ownerMid)
-                                                                putExtra(AerialMainActivity.EXTRA_OPEN_UP_NAME, owner)
-                                                                if (!ownerFace.isNullOrBlank()) {
-                                                                    putExtra(AerialMainActivity.EXTRA_OPEN_UP_FACE, ownerFace)
-                                                                }
-                                                            }
-                                                            activity.startActivity(intent)
-                                                            onExit()
+                                                            openAuthorSpace()
                                                         }
                                                         .padding(horizontal = 8.dp, vertical = 3.dp)
                                                 } else {
@@ -1272,6 +2074,7 @@ private fun AerialPlayerScreen(
                                 }
                             }
 
+                            if (!isOmni) {
                             GlassIconButton(
                                 selected = liked,
                                 accentColor = GlassPalette.BiliPink,
@@ -1356,9 +2159,11 @@ private fun AerialPlayerScreen(
                                     }
                                 },
                             ) { tint -> GlassGlyph(GlassIcon.Clock, tint, size = 16.dp) }
+                            }
 
                             Spacer(Modifier.weight(1f))
 
+                            if (!isOmni) {
                             GlassPillButton(
                                 text = when {
                                     isTripling -> "三連中..."
@@ -1418,35 +2223,61 @@ private fun AerialPlayerScreen(
                                 selected = drawerTab == PlayerDrawerTab.Quality,
                                 onClick = { drawerTab = PlayerDrawerTab.Quality },
                             )
+                            }
+                            if (sourceMode == "youtube" && omniQualities.isNotEmpty()) {
+                                val ytQLabel = omniQualities.firstOrNull { it.id == selectedOmniQuality || (selectedOmniQuality.isBlank() && it.active) }?.label
+                                    ?: selectedOmniQuality.ifBlank { "自動" }
+                                GlassPillButton(
+                                    text = ytQLabel,
+                                    selected = selectedOmniQuality.isNotBlank(),
+                                    accentColor = GlassPalette.Accent,
+                                    onClick = {
+                                        val idx = omniQualities.indexOfFirst { it.id == selectedOmniQuality }.let { if (it < 0) 0 else it }
+                                        val nextQ = omniQualities[(idx + 1) % omniQualities.size]
+                                        val savedPos = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
+                                        selectedOmniQuality = nextQ.id
+                                        showToast("切換清晰度：${nextQ.label}")
+                                        val cur = initOmniQueue.getOrNull(omniQueueIndex)
+                                            ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
+                                        loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = nextQ.id)
+                                    },
+                                )
+                            }
                             GlassPillButton(
                                 text = "${speed}x",
                                 selected = speed != 1.0f || drawerTab == PlayerDrawerTab.Speed,
                                 onClick = { drawerTab = PlayerDrawerTab.Speed },
                             )
-                            GlassPillButton(
-                                text = if (danmakuEnabled) "彈幕開" else "彈幕關",
-                                selected = danmakuEnabled,
-                                accentColor = GlassPalette.BiliPink,
-                                onClick = {
-                                    danmakuEnabled = !danmakuEnabled
-                                    AerialPrefs.setDanmakuEnabled(danmakuEnabled)
-                                },
-                            )
-                            GlassPillButton(
-                                text = "選集/推薦",
-                                selected = drawerTab == PlayerDrawerTab.Parts,
-                                onClick = { drawerTab = PlayerDrawerTab.Parts },
-                            )
+                            if (!isOmni) {
+                                GlassPillButton(
+                                    text = if (danmakuEnabled) "彈幕開" else "彈幕關",
+                                    selected = danmakuEnabled,
+                                    accentColor = GlassPalette.BiliPink,
+                                    onClick = {
+                                        danmakuEnabled = !danmakuEnabled
+                                        AerialPrefs.setDanmakuEnabled(danmakuEnabled)
+                                    },
+                                )
+                            }
+                            if (!isOmni || isHongguo) {
+                                GlassPillButton(
+                                    text = if (isHongguo) "選集" else "選集/推薦",
+                                    selected = drawerTab == PlayerDrawerTab.Parts,
+                                    onClick = { drawerTab = PlayerDrawerTab.Parts },
+                                )
+                            }
                             GlassPillButton(
                                 text = "評論",
                                 selected = drawerTab == PlayerDrawerTab.Comments,
                                 onClick = { drawerTab = PlayerDrawerTab.Comments },
                             )
-                            GlassPillButton(
-                                text = "診斷",
-                                selected = drawerTab == PlayerDrawerTab.Diag,
-                                onClick = { drawerTab = PlayerDrawerTab.Diag },
-                            )
+                            if (!isOmni) {
+                                GlassPillButton(
+                                    text = "診斷",
+                                    selected = drawerTab == PlayerDrawerTab.Diag,
+                                    onClick = { drawerTab = PlayerDrawerTab.Diag },
+                                )
+                            }
                         }
                     }
                 }
@@ -1465,15 +2296,23 @@ private fun AerialPlayerScreen(
             val tab = drawerTab ?: PlayerDrawerTab.Audio
             val seasonCount = bundle?.ugcSeasonEpisodes?.size ?: 0
             val relatedCount = bundle?.related?.size ?: 0
-            val tabEntries = remember(seasonCount, relatedCount) {
-                listOf(
-                    PlayerDrawerTab.Audio to "音質",
-                    PlayerDrawerTab.Quality to "畫質",
-                    PlayerDrawerTab.Speed to "倍速",
-                    PlayerDrawerTab.Season to "合集 ($seasonCount)",
-                    PlayerDrawerTab.Parts to "推薦 ($relatedCount)",
-                    PlayerDrawerTab.Diag to "診斷",
-                )
+            val tabEntries = remember(seasonCount, relatedCount, isOmni, isHongguo, omniEpisodes.size) {
+                if (isOmni) {
+                    buildList {
+                        if (isHongguo) add(PlayerDrawerTab.Parts to "選集 (${omniEpisodes.size})")
+                        add(PlayerDrawerTab.Comments to "評論")
+                        add(PlayerDrawerTab.Speed to "倍速")
+                    }
+                } else {
+                    listOf(
+                        PlayerDrawerTab.Audio to "音質",
+                        PlayerDrawerTab.Quality to "畫質",
+                        PlayerDrawerTab.Speed to "倍速",
+                        PlayerDrawerTab.Season to "合集 ($seasonCount)",
+                        PlayerDrawerTab.Parts to "推薦 ($relatedCount)",
+                        PlayerDrawerTab.Diag to "診斷",
+                    )
+                }
             }
             GlassSurface(
                 corner = 24.dp,
@@ -1820,6 +2659,53 @@ private fun AerialPlayerScreen(
                                     .take(20)
                             }
                             val showParts = parts.size > 1
+                            if (isHongguo) {
+                                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                                    item(contentType = "section_header") {
+                                        BasicText("短劇選集 (${omniEpisodes.size})", style = GlassType.Headline)
+                                    }
+                                    if (omniEpisodes.isEmpty()) {
+                                        item(contentType = "empty") {
+                                            BasicText("暫無選集資訊", style = GlassType.Callout)
+                                        }
+                                    } else {
+                                        val chunked = omniEpisodes.chunked(4)
+                                        itemsIndexed(chunked) { rowIdx, rowEps ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                rowEps.forEachIndexed { colIdx, ep ->
+                                                    val globalIdx = rowIdx * 4 + colIdx
+                                                    val isCur = ep.id == omniMediaId
+                                                    GlassPillButton(
+                                                        text = ep.title.ifBlank { "第${globalIdx + 1}集" },
+                                                        selected = isCur,
+                                                        accentColor = Color(0xFFFF4D4F),
+                                                        onClick = {
+                                                            drawerTab = null
+                                                            loadOmniTarget(
+                                                                ep.copy(
+                                                                    author = owner.ifBlank { ep.author },
+                                                                    cover = cover.ifBlank { ep.cover },
+                                                                    isVertical = true,
+                                                                ),
+                                                                startPosSec = 0,
+                                                            )
+                                                        },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .then(if (globalIdx == 0) Modifier.focusRequester(drawerFocus) else Modifier),
+                                                    )
+                                                }
+                                                repeat((4 - rowEps.size).coerceAtLeast(0)) {
+                                                    Spacer(Modifier.weight(1f))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
                                 if (showParts) {
                                     item(contentType = "section_header") { BasicText("分 P 選集 (${parts.size})", style = GlassType.Headline) }
@@ -1874,6 +2760,7 @@ private fun AerialPlayerScreen(
                                     }
                                 }
                             }
+                            }
                         }
 
                         PlayerDrawerTab.Comments -> {
@@ -1881,6 +2768,8 @@ private fun AerialPlayerScreen(
                             PlayerCommentsDrawerContent(
                                 aid = commentAid,
                                 drawerTabFocus = drawerTabFocus,
+                                sourceMode = sourceMode,
+                                omniMediaId = omniMediaId,
                             )
                         }
 
@@ -2139,18 +3028,25 @@ private fun RelatedVideoRow(card: VideoCard, modifier: Modifier = Modifier, onCl
 private fun PlayerCommentsDrawerContent(
     aid: Long,
     drawerTabFocus: FocusRequester,
+    sourceMode: String = "bili",
+    omniMediaId: String = "",
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isOmni = sourceMode in listOf("youtube", "douyin", "hongguo")
+    val omniClient = remember(context) { OmniCoreClient(context) }
+    val contentKey = if (isOmni) "$sourceMode:$omniMediaId" else "bili:$aid"
     val scope = rememberCoroutineScope()
-    var sortHot by remember(aid) { mutableStateOf(true) }
-    var items by remember(aid) { mutableStateOf<List<PlayerCommentItem>>(emptyList()) }
-    var page by remember(aid) { mutableStateOf(1) }
-    var hasMore by remember(aid) { mutableStateOf(true) }
-    var isLoading by remember(aid) { mutableStateOf(false) }
-    var errorMsg by remember(aid) { mutableStateOf<String?>(null) }
+    var sortHot by remember(contentKey) { mutableStateOf(true) }
+    var items by remember(contentKey) { mutableStateOf<List<PlayerCommentItem>>(emptyList()) }
+    var page by remember(contentKey) { mutableStateOf(1) }
+    var omniCursor by remember(contentKey) { mutableStateOf("") }
+    var hasMore by remember(contentKey) { mutableStateOf(true) }
+    var isLoading by remember(contentKey) { mutableStateOf(false) }
+    var errorMsg by remember(contentKey) { mutableStateOf<String?>(null) }
 
-    var activeRoot by remember(aid) { mutableStateOf<PlayerCommentItem?>(null) }
-    var subReplies by remember(aid) { mutableStateOf<List<PlayerCommentItem>>(emptyList()) }
-    var subLoading by remember(aid) { mutableStateOf(false) }
+    var activeRoot by remember(contentKey) { mutableStateOf<PlayerCommentItem?>(null) }
+    var subReplies by remember(contentKey) { mutableStateOf<List<PlayerCommentItem>>(emptyList()) }
+    var subLoading by remember(contentKey) { mutableStateOf(false) }
 
     fun parseCommentArray(arr: org.json.JSONArray?): List<PlayerCommentItem> {
         if (arr == null) return emptyList()
@@ -2176,7 +3072,9 @@ private fun PlayerCommentsDrawerContent(
     }
 
     fun loadComments(reset: Boolean, hot: Boolean = sortHot) {
-        if (aid <= 0L || isLoading) return
+        if (isLoading) return
+        if (!isOmni && aid <= 0L) return
+        if (isOmni && omniMediaId.isBlank()) return
         if (!reset && !hasMore) return
         val nextPn = if (reset) 1 else page + 1
         isLoading = true
@@ -2184,26 +3082,51 @@ private fun PlayerCommentsDrawerContent(
         if (reset) {
             items = emptyList()
             page = 1
+            omniCursor = ""
             hasMore = true
         }
         scope.launch {
-            runCatching {
-                BiliApi.commentPage(
-                    type = 1,
-                    oid = aid,
-                    sort = if (hot) 1 else 0,
-                    pn = nextPn,
-                    ps = 20,
-                    noHot = 1,
-                )
-            }.onSuccess { data ->
-                val parsed = parseCommentArray(data.optJSONArray("replies"))
-                items = if (reset) parsed else (items + parsed).distinctBy { it.rpid }
-                page = nextPn
-                hasMore = parsed.size >= 15
-            }.onFailure { err ->
-                errorMsg = err.message ?: "評論載入失敗或已關閉"
-                hasMore = false
+            if (isOmni) {
+                runCatching {
+                    omniClient.getComments(sourceMode, omniMediaId, if (reset) "" else omniCursor)
+                }.onSuccess { (list, next) ->
+                    val parsed = list.mapIndexed { idx, c ->
+                        PlayerCommentItem(
+                            rpid = c.id.toLongOrNull() ?: (items.size + idx + 1).toLong(),
+                            uname = c.author.ifBlank { "用戶" },
+                            message = c.content,
+                            ctime = 0L,
+                            like = c.likeCount.toInt(),
+                            rcount = 0,
+                            location = c.timeText,
+                        )
+                    }
+                    items = if (reset) parsed else (items + parsed).distinctBy { it.rpid }
+                    omniCursor = next
+                    hasMore = next.isNotBlank() && parsed.isNotEmpty()
+                }.onFailure { err ->
+                    errorMsg = err.message ?: "評論載入失敗或暫不支援"
+                    hasMore = false
+                }
+            } else {
+                runCatching {
+                    BiliApi.commentPage(
+                        type = 1,
+                        oid = aid,
+                        sort = if (hot) 1 else 0,
+                        pn = nextPn,
+                        ps = 20,
+                        noHot = 1,
+                    )
+                }.onSuccess { data ->
+                    val parsed = parseCommentArray(data.optJSONArray("replies"))
+                    items = if (reset) parsed else (items + parsed).distinctBy { it.rpid }
+                    page = nextPn
+                    hasMore = parsed.size >= 15
+                }.onFailure { err ->
+                    errorMsg = err.message ?: "評論載入失敗或已關閉"
+                    hasMore = false
+                }
             }
             isLoading = false
         }
@@ -2223,8 +3146,12 @@ private fun PlayerCommentsDrawerContent(
         }
     }
 
-    LaunchedEffect(aid, sortHot) {
-        if (aid > 0L) loadComments(reset = true, hot = sortHot)
+    LaunchedEffect(contentKey, sortHot) {
+        if (isOmni) {
+            if (omniMediaId.isNotBlank()) loadComments(reset = true, hot = sortHot)
+        } else if (aid > 0L) {
+            loadComments(reset = true, hot = sortHot)
+        }
     }
 
     Column(
@@ -2286,7 +3213,7 @@ private fun PlayerCommentsDrawerContent(
                     onClick = { if (sortHot) sortHot = false },
                 )
             }
-            if (aid <= 0L) {
+            if (!isOmni && aid <= 0L) {
                 BasicText("無法取得評論（缺少影片 AID）", style = GlassType.Callout.copy(color = Color(0xCCCDD5E3)))
             } else if (items.isEmpty() && isLoading) {
                 BasicText("正在載入評論...", style = GlassType.Callout.copy(color = Color(0xCCCDD5E3)))

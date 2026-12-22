@@ -14,3 +14,7 @@
 # Keep Jellyfin Media3 FFmpeg JNI bridge classes & methods
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -dontwarn androidx.media3.decoder.ffmpeg.**
+
+# Keep GlassTV Omni Go Core JNI bridge & JSON models
+-keep class dev.margbug.mydouyin.tv.core.** { *; }
+-keep class blbl.cat3399.omni.** { *; }

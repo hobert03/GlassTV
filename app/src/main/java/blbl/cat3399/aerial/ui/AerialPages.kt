@@ -120,6 +120,17 @@ import blbl.cat3399.core.model.HistoryEntry
 import blbl.cat3399.core.model.LiveRoomCard
 import blbl.cat3399.core.model.VideoCard
 import blbl.cat3399.core.net.BiliClient
+import blbl.cat3399.omni.HongguoPosterCard
+import blbl.cat3399.omni.HongguoTheaterHomeFeed
+import blbl.cat3399.omni.OmniAuthStatus
+import blbl.cat3399.omni.OmniChannel
+import blbl.cat3399.omni.OmniCoreClient
+import blbl.cat3399.omni.OmniCoreManager
+import blbl.cat3399.omni.OmniHistoryStore
+import blbl.cat3399.omni.OmniMediaItem
+import blbl.cat3399.omni.OmniTvFocusCapsule
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -145,13 +156,64 @@ private val HOME_CATEGORIES = listOf(
     HomeCategory("紀錄片", 177),
 )
 
+private fun normalizeOmniTitle(title: String): String =
+    title.lowercase().replace(Regex("[\\s\\p{Punct}]+"), "").trim()
+
+private fun dedupOmniItems(items: List<OmniMediaItem>): List<OmniMediaItem> {
+    val seenKeys = HashSet<String>(items.size)
+    val seenTitles = HashSet<String>(items.size)
+    val out = ArrayList<OmniMediaItem>(items.size)
+    for (item in items) {
+        val key = item.stableKey()
+        if (!seenKeys.add(key)) continue
+        val normTitle = normalizeOmniTitle(item.title)
+        if (normTitle.length >= 6 && !seenTitles.add(normTitle)) continue
+        out.add(item)
+    }
+    return out
+}
+
+private fun OmniMediaItem.toVideoCard(): VideoCard =
+    VideoCard(
+        bvid = stableKey(),
+        cid = null,
+        aid = null,
+        title = title,
+        coverUrl = cover,
+        durationSec = durationSec,
+        ownerName = author,
+        ownerFace = null,
+        view = null,
+        danmaku = null,
+        pubDate = null,
+        pubDateText = subtitle.takeIf { it.isNotBlank() },
+        progressSec = progressSec.takeIf { it > 0 }?.toLong(),
+    )
+
 @Composable
 fun HomeFeedPage(
     onPlayVideo: (VideoCard) -> Unit,
     onCoverFocused: (String?) -> Unit,
+    activePlatformId: String = "bili",
+    omniPlatforms: List<Pair<String, String>> = emptyList(),
+    onPlatformChanged: (String) -> Unit = {},
+    omniReady: Boolean = false,
+    omniStarting: Boolean = false,
+    omniError: String? = null,
+    onRetryOmni: () -> Unit = {},
+    onPlayOmniVideo: (OmniMediaItem, List<OmniMediaItem>) -> Unit = { _, _ -> },
+    onOpenPlatformPicker: (() -> Unit)? = null,
+    onOpenOmniLogin: ((String, String) -> Unit)? = null,
+    omniAuthLabel: String = "登入 / 帳號",
 ) {
+    val hgFirstRowFocus = remember { FocusRequester() }
+    val hgTopBarFocus = remember { FocusRequester() }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
+    val isBili = activePlatformId == "bili"
+
+    // Bilibili native state (100% preserved)
     var catIndex by remember { mutableIntStateOf(0) }
     var items by remember { mutableStateOf<List<VideoCard>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
@@ -159,6 +221,17 @@ fun HomeFeedPage(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableIntStateOf(1) }
     var loadJob by remember { mutableStateOf<Job?>(null) }
+
+    // Omni external platform state (YouTube / Douyin / Hongguo)
+    val omniClient = remember(context) { OmniCoreClient(context) }
+    var omniChannels by remember(activePlatformId) { mutableStateOf<List<OmniChannel>>(emptyList()) }
+    var omniCatIndex by remember(activePlatformId) { mutableIntStateOf(0) }
+    var omniItems by remember(activePlatformId) { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var omniNextCursor by remember(activePlatformId) { mutableStateOf("") }
+    var omniLoading by remember(activePlatformId) { mutableStateOf(false) }
+    var omniLoadingMore by remember(activePlatformId) { mutableStateOf(false) }
+    var omniFeedError by remember(activePlatformId) { mutableStateOf<String?>(null) }
+    var omniJob by remember { mutableStateOf<Job?>(null) }
 
     fun load(reset: Boolean, targetCatIndex: Int = catIndex) {
         val cat = HOME_CATEGORIES[targetCatIndex]
@@ -207,109 +280,284 @@ fun HomeFeedPage(
         }
     }
 
-    LaunchedEffect(catIndex) {
-        load(reset = true, targetCatIndex = catIndex)
+    fun loadOmni(reset: Boolean, targetCatIdx: Int = omniCatIndex) {
+        if (isBili || !omniReady) return
+        val channelId = omniChannels.getOrNull(targetCatIdx)?.id.orEmpty()
+        val cursor = if (reset) "" else omniNextCursor
+        if (!reset && (omniLoadingMore || omniLoading || cursor.isBlank())) return
+        if (reset) {
+            omniJob?.cancel()
+            omniItems = emptyList()
+            omniNextCursor = ""
+            omniLoading = true
+            omniLoadingMore = false
+            omniFeedError = null
+        } else {
+            omniLoadingMore = true
+        }
+        val modeSnapshot = activePlatformId
+        omniJob = scope.launch {
+            try {
+                val (fetched, next) = omniClient.getFeed(modeSnapshot, channelId, cursor)
+                if (activePlatformId != modeSnapshot || targetCatIdx != omniCatIndex) return@launch
+                val merged = if (reset) fetched else (omniItems + fetched)
+                omniItems = if (modeSnapshot == "youtube") dedupOmniItems(merged) else merged.distinctBy { it.stableKey() }
+                omniNextCursor = next
+                omniFeedError = null
+                if (reset) {
+                    gridState.scrollToItem(0)
+                    if (fetched.isNotEmpty()) onCoverFocused(fetched.first().cover)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (err: Throwable) {
+                if (activePlatformId != modeSnapshot || targetCatIdx != omniCatIndex) return@launch
+                if (reset) {
+                    omniItems = emptyList()
+                    omniFeedError = err.message ?: "載入失敗"
+                }
+            } finally {
+                if (activePlatformId == modeSnapshot && targetCatIdx == omniCatIndex) {
+                    omniLoading = false
+                    omniLoadingMore = false
+                }
+            }
+        }
     }
+
+    LaunchedEffect(isBili, catIndex) {
+        if (isBili) load(reset = true, targetCatIndex = catIndex)
+    }
+
+    var lastOmniLoadKey by remember(activePlatformId) { mutableStateOf("") }
+
+    LaunchedEffect(activePlatformId, omniReady) {
+        if (isBili || !omniReady) return@LaunchedEffect
+        val rawChs = runCatching { omniClient.getChannels(activePlatformId) }.getOrDefault(emptyList())
+        // Merge Hongguo "追劇" (track) into "我的" page rather than showing it as a top feed tab.
+        val chs = if (activePlatformId == "hongguo") rawChs.filterNot { it.id == "track" } else rawChs
+        omniChannels = chs
+        omniCatIndex = 0
+        lastOmniLoadKey = "${activePlatformId}:0"
+        loadOmni(reset = true, targetCatIdx = 0)
+    }
+
+    LaunchedEffect(activePlatformId, omniCatIndex, omniReady) {
+        if (isBili || !omniReady || omniChannels.isEmpty()) return@LaunchedEffect
+        val key = "${activePlatformId}:$omniCatIndex"
+        if (key == lastOmniLoadKey) return@LaunchedEffect
+        lastOmniLoadKey = key
+        loadOmni(reset = true, targetCatIdx = omniCatIndex)
+    }
+
+    val topBarPadding = 64.dp
+    val displayCards = if (isBili) items else remember(omniItems) { omniItems.map { it.toVideoCard() } }
+    val omniCardMap = if (isBili) emptyMap() else remember(omniItems) { omniItems.associateBy { it.stableKey() } }
 
     BiliGlassBackdropHost(
         modifier = Modifier.fillMaxSize(),
         backdrop = {
-            VideoGridBody(
-                items = items,
-                loading = loading,
-                errorMsg = errorMsg,
-                emptyText = "暫無${HOME_CATEGORIES[catIndex].label}影片",
-                onRetry = { load(reset = true, targetCatIndex = catIndex) },
-                onLoadMore = { load(reset = false, targetCatIndex = catIndex) },
-                onPlayVideo = onPlayVideo,
-                onCoverFocused = onCoverFocused,
-                topPadding = 64.dp,
-                gridState = gridState,
-            )
+            when {
+                !isBili && omniStarting -> CenteredStatusText("正在啟動聚合核心...")
+                !isBili && omniError != null -> EmptyGlassPrompt(omniError, "重試", onRetryOmni)
+                activePlatformId == "hongguo" -> {
+                    HongguoTheaterHomeFeed(
+                        items = omniItems,
+                        loading = omniLoading,
+                        errorMsg = omniFeedError,
+                        onRetry = { loadOmni(reset = true, targetCatIdx = omniCatIndex) },
+                        onLoadMore = { loadOmni(reset = false, targetCatIdx = omniCatIndex) },
+                        onPlayItem = onPlayOmniVideo,
+                        topPadding = topBarPadding,
+                        firstRowFocusRequester = hgFirstRowFocus,
+                        topBarFocusRequester = hgTopBarFocus,
+                    )
+                }
+                else -> {
+                    val emptyLabel = if (isBili) {
+                        "暫無${HOME_CATEGORIES[catIndex].label}影片"
+                    } else {
+                        "暫無內容"
+                    }
+                    VideoGridBody(
+                        items = displayCards,
+                        loading = if (isBili) loading else omniLoading,
+                        errorMsg = if (isBili) errorMsg else omniFeedError,
+                        emptyText = emptyLabel,
+                        onRetry = {
+                            if (isBili) load(reset = true, targetCatIndex = catIndex)
+                            else loadOmni(reset = true, targetCatIdx = omniCatIndex)
+                        },
+                        onLoadMore = {
+                            if (isBili) load(reset = false, targetCatIndex = catIndex)
+                            else loadOmni(reset = false, targetCatIdx = omniCatIndex)
+                        },
+                        onPlayVideo = { card ->
+                            if (isBili) {
+                                onPlayVideo(card)
+                            } else {
+                                val target = omniCardMap[card.bvid] ?: return@VideoGridBody
+                                onPlayOmniVideo(target, omniItems)
+                            }
+                        },
+                        onCoverFocused = onCoverFocused,
+                        topPadding = topBarPadding,
+                        gridState = gridState,
+                    )
+                }
+            }
         },
         overlay = {
-            // Floating Liquid Glass top segmented capsule bar over scrolling video grid
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopStart)
                     .padding(start = 108.dp, bottom = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                BiliGlassBackdropBox(
-                    corner = 999.dp,
-                    blurRadius = 24.dp,
-                    shadowElevation = 6.dp,
-                ) {
-                    val visualCfg = LocalBiliGlassVisualConfig.current
-                    val isGapps = visualCfg.effectiveTier == RenderEffectTier.PRESET_ANIM
-                    val tabBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
-                    val targetPair = tabBounds[catIndex]
-                    val animX by animateFloatAsState(
-                        targetValue = targetPair?.first ?: 0f,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-                        label = "pillX",
-                    )
-                    val animW by animateFloatAsState(
-                        targetValue = targetPair?.second ?: 0f,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-                        label = "pillW",
-                    )
-                    val moveDelta = if (targetPair != null) abs(targetPair.first - animX) else 0f
-                    val stretchFactor = if (isGapps) 0f else (moveDelta / 120f).coerceIn(0f, 1f)
-                    val density = androidx.compose.ui.platform.LocalDensity.current
-
-                    Box(modifier = Modifier.padding(4.dp)) {
-                        // Shared Liquid Sliding Pill indicator (zero nested Backdrop sampling)
-                        if (targetPair != null && animW > 1f) {
-                            Box(
-                                modifier = Modifier
-                                    .offset { IntOffset(animX.roundToInt(), 0) }
-                                    .width(with(density) { animW.toDp() })
-                                    .height(34.dp)
-                                    .graphicsLayer {
-                                        scaleX = 1f + 0.06f * stretchFactor
-                                        scaleY = 1f - 0.04f * stretchFactor
-                                    }
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(
-                                        if (isGapps) visualCfg.m3Tonal.pillActiveContainer
-                                        else visualCfg.m3Tonal.accent.copy(alpha = if (visualCfg.isDark) 0.28f else 0.20f),
-                                    ),
-                            )
+                // Only rendered when locked in OMNI_CORE mode (emptyList in BILI_ONLY)
+                // tvOS capsule rule: D-pad focus ONLY highlights; press OK to confirm switch.
+                if (omniPlatforms.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.focusProperties {
+                                if (activePlatformId == "hongguo" && omniItems.isNotEmpty()) {
+                                    down = hgFirstRowFocus
+                                }
+                            },
+                        ) {
+                            omniPlatforms.forEach { (id, label) ->
+                                OmniTvFocusCapsule(
+                                    text = label,
+                                    selected = activePlatformId == id,
+                                    onClick = { onPlatformChanged(id) },
+                                    modifier = if (id == activePlatformId) Modifier.focusRequester(hgTopBarFocus) else Modifier,
+                                )
+                            }
                         }
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            HOME_CATEGORIES.forEachIndexed { idx, cat ->
-                                Box(
-                                    modifier = Modifier.onGloballyPositioned { coords ->
-                                        tabBounds[idx] = coords.positionInParent().x to coords.size.width.toFloat()
-                                    },
-                                ) {
-                                    LightweightCapsuleTab(
-                                        text = cat.label,
-                                        selected = idx == catIndex,
-                                        onClick = {
-                                            if (catIndex != idx) {
-                                                catIndex = idx
-                                            } else {
-                                                load(reset = true, targetCatIndex = idx)
-                                            }
-                                        },
-                                    )
-                                }
+                            if (!isBili && onOpenOmniLogin != null) {
+                                val curLabel = omniPlatforms.firstOrNull { it.first == activePlatformId }?.second ?: activePlatformId
+                                OmniTvFocusCapsule(
+                                    text = omniAuthLabel,
+                                    selected = false,
+                                    onClick = { onOpenOmniLogin(activePlatformId, curLabel) },
+                                )
+                            }
+                            if (onOpenPlatformPicker != null) {
+                                OmniTvFocusCapsule(
+                                    text = "切換平台",
+                                    selected = false,
+                                    onClick = onOpenPlatformPicker,
+                                )
                             }
                         }
                     }
                 }
-                GlassIconButton(
-                    onClick = { load(reset = true, targetCatIndex = catIndex) },
-                    size = 42.dp,
-                ) { tint ->
-                    GlassGlyph(GlassIcon.Refresh, tint, size = 18.dp)
+                // Floating Liquid Glass top segmented capsule bar over scrolling video grid
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    val tabLabels = if (isBili) {
+                        HOME_CATEGORIES.map { it.label }
+                    } else {
+                        omniChannels.map { it.name }.ifEmpty { listOf("推薦") }
+                    }
+                    val activeIdx = if (isBili) catIndex else omniCatIndex.coerceIn(0, tabLabels.lastIndex)
+                    BiliGlassBackdropBox(
+                        corner = 999.dp,
+                        blurRadius = 24.dp,
+                        shadowElevation = 6.dp,
+                    ) {
+                        val visualCfg = LocalBiliGlassVisualConfig.current
+                        val isGapps = visualCfg.effectiveTier == RenderEffectTier.PRESET_ANIM
+                        val tabBounds = remember(activePlatformId, tabLabels.size) { mutableStateMapOf<Int, Pair<Float, Float>>() }
+                        val targetPair = tabBounds[activeIdx]
+                        val animX by animateFloatAsState(
+                            targetValue = targetPair?.first ?: 0f,
+                            animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+                            label = "pillX",
+                        )
+                        val animW by animateFloatAsState(
+                            targetValue = targetPair?.second ?: 0f,
+                            animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+                            label = "pillW",
+                        )
+                        val moveDelta = if (targetPair != null) abs(targetPair.first - animX) else 0f
+                        val stretchFactor = if (isGapps) 0f else (moveDelta / 120f).coerceIn(0f, 1f)
+                        val density = androidx.compose.ui.platform.LocalDensity.current
+
+                        Box(modifier = Modifier.padding(4.dp)) {
+                            if (targetPair != null && animW > 1f) {
+                                Box(
+                                    modifier = Modifier
+                                        .offset { IntOffset(animX.roundToInt(), 0) }
+                                        .width(with(density) { animW.toDp() })
+                                        .height(34.dp)
+                                        .graphicsLayer {
+                                            scaleX = 1f + 0.06f * stretchFactor
+                                            scaleY = 1f - 0.04f * stretchFactor
+                                        }
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(
+                                            if (isGapps) visualCfg.m3Tonal.pillActiveContainer
+                                            else visualCfg.m3Tonal.accent.copy(alpha = if (visualCfg.isDark) 0.28f else 0.20f),
+                                        ),
+                                )
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                tabLabels.forEachIndexed { idx, label ->
+                                    Box(
+                                        modifier = Modifier.onGloballyPositioned { coords ->
+                                            tabBounds[idx] = coords.positionInParent().x to coords.size.width.toFloat()
+                                        },
+                                    ) {
+                                        LightweightCapsuleTab(
+                                            text = label,
+                                            selected = idx == activeIdx,
+                                            onClick = {
+                                                if (isBili) {
+                                                    if (catIndex != idx) catIndex = idx
+                                                    else load(reset = true, targetCatIndex = idx)
+                                                } else {
+                                                    if (omniCatIndex != idx) omniCatIndex = idx
+                                                    else loadOmni(reset = true, targetCatIdx = idx)
+                                                }
+                                            },
+                                            modifier = Modifier.focusProperties {
+                                                if (activePlatformId == "hongguo" && omniItems.isNotEmpty()) {
+                                                    down = hgFirstRowFocus
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GlassIconButton(
+                        onClick = {
+                            if (isBili) load(reset = true, targetCatIndex = catIndex)
+                            else loadOmni(reset = true, targetCatIdx = omniCatIndex)
+                        },
+                        size = 42.dp,
+                    ) { tint ->
+                        GlassGlyph(GlassIcon.Refresh, tint, size = 18.dp)
+                    }
                 }
             }
         },
@@ -925,8 +1173,15 @@ fun SearchPage(
     onPlayEpisode: (seasonId: Long, ep: BangumiEpisode, seasonTitle: String, startPosSec: Int) -> Unit,
     onPlayLive: (LiveRoomCard) -> Unit,
     onCoverFocused: (String?) -> Unit,
+    omniMode: String? = null,
+    omniReady: Boolean = false,
+    onPlayOmniVideo: (OmniMediaItem, List<OmniMediaItem>) -> Unit = { _, _ -> },
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val omniClient = remember(context) { OmniCoreClient(context) }
+    var omniResults by remember(omniMode) { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var omniNextCursor by remember(omniMode) { mutableStateOf("") }
     val gridCols = rememberResponsiveColumns(tvDefault = 4)
     val pgcCols = rememberResponsiveColumns(tvDefault = 5)
     var query by remember { mutableStateOf("") }
@@ -990,25 +1245,35 @@ fun SearchPage(
         }
         scope.launch {
             runCatching {
-                when (tabOverride) {
-                    0 -> {
-                        val res = BiliApi.searchVideo(keyword = clean, page = targetPage)
-                        results = if (reset) res.items else (results + res.items).distinctBy { it.stableKey() }
-                        if (reset && res.items.isNotEmpty()) onCoverFocused(res.items.first().coverUrl)
-                    }
-                    1 -> {
-                        val res = BiliApi.searchMediaBangumi(keyword = clean, page = targetPage)
-                        bangumiResults = if (reset) res.items else (bangumiResults + res.items).distinctBy { it.seasonId }
-                        if (reset && res.items.isNotEmpty()) onCoverFocused(res.items.first().coverUrl)
-                    }
-                    2 -> {
-                        val res = BiliApi.searchLiveRoom(keyword = clean, page = targetPage)
-                        liveResults = if (reset) res.items else (liveResults + res.items).distinctBy { it.roomId }
-                        if (reset && res.items.isNotEmpty()) onCoverFocused(res.items.first().coverUrl)
-                    }
-                    else -> {
-                        val res = BiliApi.searchUser(keyword = clean, page = targetPage)
-                        userResults = if (reset) res.items else (userResults + res.items).distinctBy { it.mid }
+                if (omniMode != null) {
+                    if (!omniReady) throw IllegalStateException("聚合核心尚未就緒")
+                    val cursor = if (reset) "" else omniNextCursor
+                    val (fetched, next) = omniClient.search(omniMode, clean, cursor)
+                    omniResults = if (reset) fetched else (omniResults + fetched).distinctBy { it.stableKey() }
+                    omniNextCursor = next
+                    results = omniResults.map { it.toVideoCard() }
+                    if (reset && fetched.isNotEmpty()) onCoverFocused(fetched.first().cover)
+                } else {
+                    when (tabOverride) {
+                        0 -> {
+                            val res = BiliApi.searchVideo(keyword = clean, page = targetPage)
+                            results = if (reset) res.items else (results + res.items).distinctBy { it.stableKey() }
+                            if (reset && res.items.isNotEmpty()) onCoverFocused(res.items.first().coverUrl)
+                        }
+                        1 -> {
+                            val res = BiliApi.searchMediaBangumi(keyword = clean, page = targetPage)
+                            bangumiResults = if (reset) res.items else (bangumiResults + res.items).distinctBy { it.seasonId }
+                            if (reset && res.items.isNotEmpty()) onCoverFocused(res.items.first().coverUrl)
+                        }
+                        2 -> {
+                            val res = BiliApi.searchLiveRoom(keyword = clean, page = targetPage)
+                            liveResults = if (reset) res.items else (liveResults + res.items).distinctBy { it.roomId }
+                            if (reset && res.items.isNotEmpty()) onCoverFocused(res.items.first().coverUrl)
+                        }
+                        else -> {
+                            val res = BiliApi.searchUser(keyword = clean, page = targetPage)
+                            userResults = if (reset) res.items else (userResults + res.items).distinctBy { it.mid }
+                        }
                     }
                 }
             }.onSuccess {
@@ -1119,16 +1384,51 @@ fun SearchPage(
                 CenteredStatusText("選擇熱搜詞、輸入關鍵字或直接貼入 BV 號即可播放")
             } else {
                 when (searchTab) {
-                    0 -> VideoGridBody(
+                    0 -> if (omniMode == "hongguo") {
+                        when {
+                            loading && omniResults.isEmpty() -> CenteredStatusText("正在搜尋...")
+                            errorMsg != null && omniResults.isEmpty() -> EmptyGlassPrompt(errorMsg ?: "搜尋失敗", "重試") { executeSearch(activeQuery, reset = true) }
+                            omniResults.isEmpty() -> CenteredStatusText("找不到「$activeQuery」相關短劇")
+                            else -> {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(6),
+                                    contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp, start = 108.dp, end = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    itemsIndexed(omniResults, key = { idx, item -> "${item.stableKey()}_$idx" }) { index, item ->
+                                        if (index >= omniResults.size - 8) {
+                                            LaunchedEffect(omniResults.size) { executeSearch(activeQuery, reset = false) }
+                                        }
+                                        HongguoPosterCard(
+                                            item = item,
+                                            onClick = { onPlayOmniVideo(item, omniResults) },
+                                            onFocused = { onCoverFocused(it.cover) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        VideoGridBody(
                         items = results,
                         loading = loading,
                         errorMsg = errorMsg,
                         emptyText = "找不到「$activeQuery」相關影片",
                         onRetry = { executeSearch(activeQuery, reset = true) },
                         onLoadMore = { executeSearch(activeQuery, reset = false) },
-                        onPlayVideo = onPlayVideo,
+                        onPlayVideo = { card ->
+                            if (omniMode != null) {
+                                val target = omniResults.firstOrNull { it.stableKey() == card.bvid } ?: return@VideoGridBody
+                                onPlayOmniVideo(target, omniResults)
+                            } else {
+                                onPlayVideo(card)
+                            }
+                        },
                         onCoverFocused = onCoverFocused,
                     )
+                    }
                     1 -> when {
                         loading && bangumiResults.isEmpty() -> CenteredStatusText("正在搜尋番劇...")
                         bangumiResults.isEmpty() -> CenteredStatusText("找不到「$activeQuery」相關番劇")
@@ -2125,6 +2425,358 @@ private fun EmptyGlassPrompt(title: String, actionLabel: String, onAction: () ->
                 BasicText(title, style = GlassType.Headline)
                 GlassPillButton(text = actionLabel, accentColor = GlassPalette.Accent, selected = true, onClick = onAction)
             }
+        }
+    }
+}
+
+/**
+ * Independent external-platform search page (`youtube`, `douyin`, `hongguo`).
+ * Completely isolated from Bilibili hot words, tabs, and `BiliApi.*`.
+ */
+@Composable
+fun OmniSearchPage(
+    platformId: String,
+    platformLabel: String,
+    omniReady: Boolean,
+    onPlayOmniVideo: (OmniMediaItem, List<OmniMediaItem>) -> Unit,
+    onCoverFocused: (String?) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val client = remember(context) { OmniCoreClient(context) }
+    var query by remember(platformId) { mutableStateOf("") }
+    var activeQuery by remember(platformId) { mutableStateOf("") }
+    var history by remember(platformId) { mutableStateOf(OmniHistoryStore.listSearch(context, platformId)) }
+    var results by remember(platformId) { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var nextCursor by remember(platformId) { mutableStateOf("") }
+    var loading by remember(platformId) { mutableStateOf(false) }
+    var errorMsg by remember(platformId) { mutableStateOf<String?>(null) }
+
+    fun runSearch(keyword: String, reset: Boolean) {
+        val clean = keyword.trim()
+        if (clean.isEmpty()) return
+        if (!reset && (loading || nextCursor.isBlank())) return
+        query = clean
+        activeQuery = clean
+        if (reset) {
+            loading = true
+            errorMsg = null
+            results = emptyList()
+            nextCursor = ""
+            OmniHistoryStore.recordSearch(context, platformId, clean)
+            history = OmniHistoryStore.listSearch(context, platformId)
+        }
+        scope.launch {
+            runCatching {
+                if (!omniReady) {
+                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                    if (cfg == null || cfg.error.isNotBlank()) {
+                        throw IllegalStateException(cfg?.error ?: "聚合核心尚未就緒")
+                    }
+                }
+                client.search(platformId, clean, if (reset) "" else nextCursor)
+            }.onSuccess { (fetched, next) ->
+                results = if (reset) fetched else (results + fetched).distinctBy { it.stableKey() }
+                nextCursor = next
+                if (reset && fetched.isNotEmpty()) onCoverFocused(fetched.first().cover)
+            }.onFailure { err ->
+                if (reset) errorMsg = err.message ?: "搜尋失敗"
+            }
+            loading = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 108.dp, top = 4.dp, end = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+                    .liquidGlassSurface(corner = 999.dp, fillColor = GlassPalette.Glass)
+                    .padding(horizontal = 18.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (query.isEmpty()) {
+                    BasicText("搜尋 $platformLabel...", style = GlassType.Body.copy(color = GlassPalette.TertiaryLabel))
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    textStyle = GlassType.Body.copy(color = GlassPalette.Label),
+                    cursorBrush = SolidColor(GlassPalette.Accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { runSearch(query, reset = true) }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            GlassPillButton(
+                text = "搜尋",
+                selected = true,
+                accentColor = GlassPalette.Accent,
+                onClick = { runSearch(query, reset = true) },
+            )
+        }
+
+        if (activeQuery.isEmpty()) {
+            if (history.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    BasicText("$platformLabel 搜尋紀錄", style = GlassType.Headline)
+                    GlassPillButton(
+                        text = "清空",
+                        onClick = {
+                            OmniHistoryStore.clearSearch(context, platformId)
+                            history = emptyList()
+                        },
+                    )
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(history) { kw ->
+                        OmniTvFocusCapsule(
+                            text = kw,
+                            selected = false,
+                            onClick = { runSearch(kw, reset = true) },
+                        )
+                    }
+                }
+            } else {
+                CenteredStatusText("輸入關鍵字搜尋 $platformLabel 內容")
+            }
+        } else if (loading && results.isEmpty()) {
+            CenteredStatusText("正在搜尋 $platformLabel...")
+        } else if (errorMsg != null && results.isEmpty()) {
+            EmptyGlassPrompt(errorMsg ?: "搜尋失敗", "重試") { runSearch(activeQuery, reset = true) }
+        } else if (results.isEmpty()) {
+            CenteredStatusText("找不到「$activeQuery」相關內容")
+        } else if (platformId == "hongguo") {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(6),
+                contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                itemsIndexed(results, key = { idx, item -> "${item.stableKey()}_$idx" }) { index, item ->
+                    if (index >= results.size - 8) {
+                        LaunchedEffect(results.size) { runSearch(activeQuery, reset = false) }
+                    }
+                    HongguoPosterCard(
+                        item = item,
+                        onClick = { onPlayOmniVideo(item, results) },
+                        onFocused = { onCoverFocused(it.cover) },
+                    )
+                }
+            }
+        } else {
+            val cards = remember(results) { results.map { it.toVideoCard() } }
+            VideoGridBody(
+                items = cards,
+                loading = loading,
+                errorMsg = errorMsg,
+                emptyText = "找不到「$activeQuery」相關內容",
+                onRetry = { runSearch(activeQuery, reset = true) },
+                onLoadMore = { runSearch(activeQuery, reset = false) },
+                onPlayVideo = { card ->
+                    val target = results.firstOrNull { it.stableKey() == card.bvid } ?: return@VideoGridBody
+                    onPlayOmniVideo(target, results)
+                },
+                onCoverFocused = onCoverFocused,
+            )
+        }
+    }
+}
+
+/**
+ * Per-platform "My" page (`youtube`, `douyin`, `hongguo`):
+ * - Account login / logout / switch platform card
+ * - Platform-isolated local watch history with resume & clear
+ */
+@Composable
+fun OmniMinePage(
+    platformId: String,
+    platformLabel: String,
+    onOpenLogin: () -> Unit,
+    onOpenPlatformPicker: () -> Unit,
+    onPlayOmniVideo: (OmniMediaItem, List<OmniMediaItem>) -> Unit,
+    onCoverFocused: (String?) -> Unit,
+    onAuthChanged: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val client = remember(context) { OmniCoreClient(context) }
+    var authStatus by remember(platformId) { mutableStateOf<OmniAuthStatus?>(null) }
+    var watchHistory by remember(platformId) { mutableStateOf(OmniHistoryStore.listWatch(context, platformId)) }
+    var hongguoFavorites by remember(platformId) { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var historySynced by remember(platformId) { mutableStateOf(false) }
+    var busyLogout by remember { mutableStateOf(false) }
+
+    LaunchedEffect(platformId) {
+        watchHistory = OmniHistoryStore.listWatch(context, platformId)
+        historySynced = false
+        if (OmniCoreManager.isLoaded()) {
+            val st = runCatching { client.getAuthStatus()[platformId] }.getOrNull()
+            authStatus = st
+            if (st?.signedIn == true) {
+                runCatching { client.getHubHistory(60) }
+                    .onSuccess { cloud ->
+                        val sameMode = cloud.filter { it.source == platformId }
+                        watchHistory = OmniHistoryStore.mergeWithCloud(context, platformId, sameMode)
+                        historySynced = true
+                    }
+            }
+            if (platformId == "hongguo") {
+                runCatching { client.getHongguoTrack("favorites") }
+                    .onSuccess { favs -> hongguoFavorites = favs }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 108.dp, top = 8.dp, end = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        GlassSurface(corner = 20.dp, fillColor = GlassPalette.Glass) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 22.dp, vertical = 18.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    BasicText("$platformLabel · 我的", style = GlassType.Title)
+                    val stText = if (authStatus?.signedIn == true) {
+                        "已登入${if (!authStatus?.account.isNullOrBlank()) " · ${authStatus?.account}" else ""}"
+                    } else {
+                        "尚未登入 $platformLabel 帳號"
+                    }
+                    BasicText(stText, style = GlassType.Callout.copy(color = GlassPalette.SecondaryLabel))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (authStatus?.signedIn == true) {
+                        GlassPillButton(
+                            text = if (busyLogout) "登出中..." else "登出",
+                            onClick = {
+                                if (busyLogout) return@GlassPillButton
+                                busyLogout = true
+                                scope.launch {
+                                    runCatching { client.logout(platformId) }
+                                    authStatus = OmniAuthStatus(platformId, signedIn = false)
+                                    busyLogout = false
+                                    onAuthChanged()
+                                }
+                            },
+                        )
+                    } else {
+                        GlassPillButton(
+                            text = "登入帳號",
+                            selected = true,
+                            accentColor = GlassPalette.Accent,
+                            onClick = onOpenLogin,
+                        )
+                    }
+                    GlassPillButton(
+                        text = "切換平台",
+                        onClick = onOpenPlatformPicker,
+                    )
+                }
+            }
+        }
+
+        if (platformId == "hongguo" && hongguoFavorites.isNotEmpty()) {
+            BasicText("追劇／收藏 (${hongguoFavorites.size})", style = GlassType.Headline)
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(end = 8.dp),
+            ) {
+                items(hongguoFavorites, key = { "fav_${it.stableKey()}" }) { item ->
+                    HongguoPosterCard(
+                        item = item,
+                        onClick = { onPlayOmniVideo(item, hongguoFavorites) },
+                        onFocused = { onCoverFocused(it.cover) },
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BasicText("觀看歷史 (${watchHistory.size})", style = GlassType.Headline)
+                GlassBadge(
+                    text = if (historySynced) "帳號同步" else "本地記錄",
+                    bgColor = if (historySynced) GlassPalette.Accent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.14f),
+                    textColor = if (historySynced) Color.White else GlassPalette.SecondaryLabel,
+                )
+            }
+            if (watchHistory.isNotEmpty()) {
+                GlassPillButton(
+                    text = "清空歷史",
+                    onClick = {
+                        OmniHistoryStore.clearWatch(context, platformId)
+                        watchHistory = emptyList()
+                        if (historySynced) {
+                            scope.launch { runCatching { client.deleteHubHistory(platformId) } }
+                        }
+                    },
+                )
+            }
+        }
+
+        if (watchHistory.isEmpty()) {
+            CenteredStatusText("尚無 $platformLabel 觀看紀錄")
+        } else if (platformId == "hongguo") {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(6),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                itemsIndexed(watchHistory, key = { idx, item -> "hist_${item.stableKey()}_$idx" }) { _, item ->
+                    HongguoPosterCard(
+                        item = item,
+                        onClick = { onPlayOmniVideo(item, watchHistory) },
+                        onFocused = { onCoverFocused(it.cover) },
+                    )
+                }
+            }
+        } else {
+            val cards = remember(watchHistory) { watchHistory.map { it.toVideoCard() } }
+            VideoGridBody(
+                items = cards,
+                loading = false,
+                errorMsg = null,
+                emptyText = "尚無觀看紀錄",
+                onRetry = {},
+                onLoadMore = {},
+                onPlayVideo = { card ->
+                    val target = watchHistory.firstOrNull { it.stableKey() == card.bvid } ?: return@VideoGridBody
+                    onPlayOmniVideo(target, watchHistory)
+                },
+                onCoverFocused = onCoverFocused,
+            )
         }
     }
 }

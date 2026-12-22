@@ -25,7 +25,7 @@ import kotlin.coroutines.coroutineContext
 
 object AppUpdater {
     private const val LATEST_RELEASE_API =
-        "https://api.github.com/repos/hobert03/BiliGlass/releases/latest"
+        "https://api.github.com/repos/hobert03/GlassTV/releases/latest"
     private const val DEFAULT_MIRROR_PREFIX = "https://ghfast.top/"
     private const val UPDATES_DIR = "updates"
 
@@ -37,7 +37,7 @@ object AppUpdater {
         val downloadUrl: String,
         val mirrorDownloadUrl: String?,
         val sizeBytes: Long,
-        val releaseHtmlUrl: String = "https://github.com/hobert03/BiliGlass/releases/latest",
+        val releaseHtmlUrl: String = "https://github.com/hobert03/GlassTV/releases/latest",
     )
 
     sealed class CheckResult {
@@ -133,7 +133,7 @@ object AppUpdater {
                     mirrorDownloadUrl = mirrorUrl,
                     sizeBytes = chosen?.optLong("size", 0L) ?: 0L,
                     releaseHtmlUrl = json.optString("html_url", "").trim()
-                        .ifBlank { "https://github.com/hobert03/BiliGlass/releases/latest" },
+                        .ifBlank { "https://github.com/hobert03/GlassTV/releases/latest" },
                 ),
             )
         } catch (e: CancellationException) {

@@ -82,9 +82,19 @@ import blbl.cat3399.core.update.AppUpdater
 import blbl.cat3399.ui.foundation.TvFocusBoundary
 import blbl.cat3399.ui.foundation.TvOverlayHost
 import blbl.cat3399.ui.foundation.tvFocusGroup
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import blbl.cat3399.omni.OmniChannelPage
+import blbl.cat3399.omni.OmniCoreManager
+import blbl.cat3399.omni.OmniDouyinFeedPlayer
+import blbl.cat3399.omni.OmniLoginDialog
+import blbl.cat3399.omni.OmniMediaItem
+import blbl.cat3399.omni.OmniPickerPlatform
+import blbl.cat3399.omni.OmniPlatformPicker
+import blbl.cat3399.omni.OmniShortsPage
 import blbl.cat3399.ui.theme.AccentColorStyle
 import blbl.cat3399.ui.theme.BiliGlassBackdropBox
 import blbl.cat3399.ui.theme.BiliGlassBackdropHost
@@ -99,6 +109,7 @@ import blbl.cat3399.feature.login.QrLoginActivity
 
 private enum class MainTab(val label: String, val icon: GlassIcon) {
     Home("首頁", GlassIcon.Home),
+    Shorts("Shorts", GlassIcon.Shorts),
     Dynamic("動態", GlassIcon.Dynamic),
     Bangumi("番劇", GlassIcon.Bangumi),
     Live("直播", GlassIcon.Live),
@@ -107,29 +118,53 @@ private enum class MainTab(val label: String, val icon: GlassIcon) {
     Settings("設定", GlassIcon.Settings),
 }
 
+private enum class OmniPlatform(val id: String, val label: String) {
+    Bili("bili", "B 站"),
+    YouTube("youtube", "YouTube"),
+    Douyin("douyin", "抖音"),
+    Hongguo("hongguo", "紅果"),
+}
+
 data class PendingUpSpace(val mid: Long, val name: String, val face: String? = null)
+
+data class PendingOmniChannel(
+    val mode: String,
+    val authorId: String,
+    val name: String,
+    val avatar: String? = null,
+)
 
 class AerialMainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OPEN_UP_MID = "open_up_mid"
         const val EXTRA_OPEN_UP_NAME = "open_up_name"
         const val EXTRA_OPEN_UP_FACE = "open_up_face"
+        const val EXTRA_OPEN_OMNI_CHANNEL_MODE = "open_omni_channel_mode"
+        const val EXTRA_OPEN_OMNI_CHANNEL_ID = "open_omni_channel_id"
+        const val EXTRA_OPEN_OMNI_CHANNEL_NAME = "open_omni_channel_name"
+        const val EXTRA_OPEN_OMNI_CHANNEL_AVATAR = "open_omni_channel_avatar"
         internal var autoUpdateCheckedThisSession = false
     }
 
     private var accountRefreshKey by mutableIntStateOf(0)
     private var pendingUpSpace by mutableStateOf<PendingUpSpace?>(null)
+    private var pendingOmniChannel by mutableStateOf<PendingOmniChannel?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Immersive.apply(this, true)
         consumeUpSpaceIntent(intent)
+        consumeOmniChannelIntent(intent)
         setContent {
             AerialMainRoot(
                 refreshKey = accountRefreshKey,
                 pendingUpSpace = pendingUpSpace,
                 onDismissUpSpace = { pendingUpSpace = null },
+                pendingOmniChannel = pendingOmniChannel,
+                onOpenOmniChannel = { pendingOmniChannel = it },
+                onDismissOmniChannel = { pendingOmniChannel = null },
                 onPlayVideo = { openVideo(it) },
+                onPlayOmniVideo = { item, queue -> openOmniVideo(item, queue) },
                 onPlayEpisode = { seasonId, ep, seasonTitle, startPos -> openEpisode(seasonId, ep, seasonTitle, startPos) },
                 onPlayLive = { openLive(it) },
                 onOpenLogin = { startActivity(Intent(this, QrLoginActivity::class.java)) },
@@ -145,6 +180,7 @@ class AerialMainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeUpSpaceIntent(intent)
+        consumeOmniChannelIntent(intent)
     }
 
     private fun consumeUpSpaceIntent(intent: Intent?) {
@@ -157,6 +193,19 @@ class AerialMainActivity : ComponentActivity() {
         }
     }
 
+    private fun consumeOmniChannelIntent(intent: Intent?) {
+        val mode = intent?.getStringExtra(EXTRA_OPEN_OMNI_CHANNEL_MODE).orEmpty()
+        if (mode.isNotBlank()) {
+            val id = intent?.getStringExtra(EXTRA_OPEN_OMNI_CHANNEL_ID).orEmpty()
+            val name = intent?.getStringExtra(EXTRA_OPEN_OMNI_CHANNEL_NAME).orEmpty()
+            val avatar = intent?.getStringExtra(EXTRA_OPEN_OMNI_CHANNEL_AVATAR)?.takeIf { it.isNotBlank() }
+            if (id.isNotBlank() || name.isNotBlank()) {
+                pendingOmniChannel = PendingOmniChannel(mode = mode, authorId = id, name = name, avatar = avatar)
+            }
+            intent?.removeExtra(EXTRA_OPEN_OMNI_CHANNEL_MODE)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         Immersive.apply(this, true)
@@ -165,6 +214,7 @@ class AerialMainActivity : ComponentActivity() {
 
     private fun openVideo(card: VideoCard) {
         val intent = Intent(this, AerialPlayerActivity::class.java).apply {
+            putExtra(AerialPlayerActivity.EXTRA_SOURCE_MODE, "bili")
             putExtra(AerialPlayerActivity.EXTRA_BVID, card.bvid)
             putExtra(AerialPlayerActivity.EXTRA_AID, card.aid ?: 0L)
             putExtra(AerialPlayerActivity.EXTRA_CID, card.cid ?: 0L)
@@ -174,6 +224,48 @@ class AerialMainActivity : ComponentActivity() {
             putExtra(AerialPlayerActivity.EXTRA_OWNER_NAME, card.ownerName)
             putExtra(AerialPlayerActivity.EXTRA_COVER, card.coverUrl)
             putExtra(AerialPlayerActivity.EXTRA_START_POS_SEC, card.progressSec ?: 0)
+        }
+        startActivity(intent)
+    }
+
+    private fun openOmniVideo(item: OmniMediaItem, queue: List<OmniMediaItem>) {
+        val isVert = item.isVertical || item.source == "douyin" || item.source == "hongguo"
+        val effectiveQueue = if (queue.isNotEmpty()) queue else listOf(item)
+        val startIndex = effectiveQueue.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+        val intent = Intent(this, AerialPlayerActivity::class.java).apply {
+            putExtra(AerialPlayerActivity.EXTRA_SOURCE_MODE, item.source)
+            putExtra(AerialPlayerActivity.EXTRA_MEDIA_ID, item.id)
+            putExtra(AerialPlayerActivity.EXTRA_IS_VERTICAL, isVert)
+            putExtra(AerialPlayerActivity.EXTRA_TITLE, item.title)
+            putExtra(AerialPlayerActivity.EXTRA_OWNER_NAME, item.author)
+            putExtra(AerialPlayerActivity.EXTRA_AUTHOR_ID, item.authorId)
+            putExtra(AerialPlayerActivity.EXTRA_COVER, item.cover)
+            putExtra(AerialPlayerActivity.EXTRA_START_POS_SEC, item.progressSec)
+            putStringArrayListExtra(
+                AerialPlayerActivity.EXTRA_OMNI_QUEUE_IDS,
+                ArrayList(effectiveQueue.map { it.id }),
+            )
+            putStringArrayListExtra(
+                AerialPlayerActivity.EXTRA_OMNI_QUEUE_TITLES,
+                ArrayList(effectiveQueue.map { it.title }),
+            )
+            putStringArrayListExtra(
+                AerialPlayerActivity.EXTRA_OMNI_QUEUE_AUTHORS,
+                ArrayList(effectiveQueue.map { it.author }),
+            )
+            putStringArrayListExtra(
+                AerialPlayerActivity.EXTRA_OMNI_QUEUE_AUTHOR_IDS,
+                ArrayList(effectiveQueue.map { it.authorId }),
+            )
+            putStringArrayListExtra(
+                AerialPlayerActivity.EXTRA_OMNI_QUEUE_COVERS,
+                ArrayList(effectiveQueue.map { it.cover }),
+            )
+            putExtra(
+                AerialPlayerActivity.EXTRA_OMNI_QUEUE_VERTICAL,
+                effectiveQueue.map { it.isVertical || it.source == "douyin" || it.source == "hongguo" }.toBooleanArray(),
+            )
+            putExtra(AerialPlayerActivity.EXTRA_OMNI_QUEUE_INDEX, startIndex)
         }
         startActivity(intent)
     }
@@ -212,13 +304,18 @@ private fun AerialMainRoot(
     refreshKey: Int,
     pendingUpSpace: PendingUpSpace? = null,
     onDismissUpSpace: () -> Unit = {},
+    pendingOmniChannel: PendingOmniChannel? = null,
+    onOpenOmniChannel: (PendingOmniChannel) -> Unit = {},
+    onDismissOmniChannel: () -> Unit = {},
     onPlayVideo: (VideoCard) -> Unit,
+    onPlayOmniVideo: (OmniMediaItem, List<OmniMediaItem>) -> Unit = { _, _ -> },
     onPlayEpisode: (Long, BangumiEpisode, String, Int) -> Unit,
     onPlayLive: (LiveRoomCard) -> Unit,
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    var lockedCoreMode by remember { mutableStateOf(AerialPrefs.getLockedCoreMode(context)) }
     val systemDark = isSystemInDarkTheme()
     var visualStyle by remember { mutableStateOf(AerialPrefs.getVisualStyle(context)) }
     var themeMode by remember { mutableStateOf(AerialPrefs.getThemeMode(context)) }
@@ -252,6 +349,14 @@ private fun AerialMainRoot(
         GlassPalette.applyTheme(syncedStyle, syncedMode, systemDark)
     }
     var activeTab by remember { mutableStateOf(MainTab.Home) }
+    var activePlatform by remember { mutableStateOf(OmniPlatform.Bili) }
+    // Never persisted: every cold start / re-entry in OMNI_CORE opens the Liquid Glass platform picker.
+    // BILI_ONLY always skips the picker completely.
+    var showPlatformPicker by remember { mutableStateOf(lockedCoreMode == CoreMode.OMNI_CORE) }
+    var omniLoginTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var omniReady by remember { mutableStateOf(false) }
+    var omniStarting by remember { mutableStateOf(false) }
+    var omniError by remember { mutableStateOf<String?>(null) }
     var focusedCover by remember { mutableStateOf<String?>(null) }
     var ambientEnabled by remember { mutableStateOf(AerialPrefs.isAmbientBackdropEnabled(context)) }
     var account by remember { mutableStateOf(AccountSummary(isLogin = BiliClient.cookies.hasSessData())) }
@@ -293,7 +398,34 @@ private fun AerialMainRoot(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(lockedCoreMode, activePlatform, showPlatformPicker) {
+        if (lockedCoreMode != CoreMode.OMNI_CORE || showPlatformPicker || activePlatform == OmniPlatform.Bili) {
+            return@LaunchedEffect
+        }
+        if (omniReady) {
+            if (activePlatform == OmniPlatform.YouTube) {
+                OmniCoreManager.ensureWebViewBridge(context)
+            }
+            return@LaunchedEffect
+        }
+        omniStarting = true
+        omniError = null
+        val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+        if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
+            omniReady = true
+            omniError = null
+            if (activePlatform == OmniPlatform.YouTube) {
+                OmniCoreManager.ensureWebViewBridge(context)
+            }
+        } else {
+            omniReady = false
+            omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
+        }
+        omniStarting = false
+    }
+
+    LaunchedEffect(lockedCoreMode, showPlatformPicker) {
+        if (lockedCoreMode == null || showPlatformPicker) return@LaunchedEffect
         val now = System.currentTimeMillis()
         val lastCheck = AerialPrefs.getLastUpdateCheckAtMs(context)
         if (!AerialMainActivity.autoUpdateCheckedThisSession &&
@@ -304,7 +436,8 @@ private fun AerialMainRoot(
         }
     }
 
-    LaunchedEffect(refreshKey) {
+    LaunchedEffect(refreshKey, showPlatformPicker) {
+        if (lockedCoreMode == null || showPlatformPicker) return@LaunchedEffect
         runCatching { BiliApi.nav() }.onSuccess { json ->
             val data = json.optJSONObject("data")
             val isLogin = data?.optBoolean("isLogin", false) ?: BiliClient.cookies.hasSessData()
@@ -328,6 +461,7 @@ private fun AerialMainRoot(
     }
     val updateOverlayOpen = showUpdateDialog && availableUpdate != null
     val upOverlayOpen = pendingUpSpace != null
+    val omniChannelOverlayOpen = pendingOmniChannel != null
     val navRailFocusRequester = remember { FocusRequester() }
     val contentFirstFocusRequester = remember { FocusRequester() }
     var upSpaceVideos by remember(pendingUpSpace?.mid) { mutableStateOf<List<VideoCard>>(emptyList()) }
@@ -344,10 +478,60 @@ private fun AerialMainRoot(
         upSpaceLoading = false
     }
     CompositionLocalProvider(LocalBiliGlassVisualConfig provides visualConfig) {
+        if (lockedCoreMode == null) {
+            CoreLockOnboarding(
+                onLocked = { mode ->
+                    lockedCoreMode = mode
+                    showPlatformPicker = (mode == CoreMode.OMNI_CORE)
+                },
+            )
+            return@CompositionLocalProvider
+        }
+        // Deferred mounting: in OMNI_CORE picker state, do NOT compose HomeFeedPage or start any core.
+        if (lockedCoreMode == CoreMode.OMNI_CORE && showPlatformPicker) {
+            val pickerPlatforms = listOf(
+                OmniPickerPlatform("bili", "B 站", "B", GlassPalette.BiliPink, "原生核"),
+                OmniPickerPlatform("youtube", "YouTube", "Y", Color(0xFFFF0033), "外站核"),
+                OmniPickerPlatform("douyin", "抖音", "抖", Color(0xFFFE2C55), "豎屏流"),
+                OmniPickerPlatform("hongguo", "紅果", "紅", Color(0xFFFF4D4F), "短劇庫"),
+            )
+            OmniPlatformPicker(
+                platforms = pickerPlatforms,
+                onSelectPlatform = { id ->
+                    val target = OmniPlatform.entries.firstOrNull { it.id == id } ?: OmniPlatform.Bili
+                    activePlatform = target
+                    activeTab = MainTab.Home
+                    showPlatformPicker = false
+                },
+                onOpenSettings = {
+                    activePlatform = OmniPlatform.Bili
+                    activeTab = MainTab.Settings
+                    showPlatformPicker = false
+                },
+                onOpenPlatformLogin = { id, label ->
+                    omniLoginTarget = id to label
+                },
+            )
+            val pendingLogin = omniLoginTarget
+            if (pendingLogin != null) {
+                OmniLoginDialog(
+                    mode = pendingLogin.first,
+                    modeLabel = pendingLogin.second,
+                    onDismiss = { omniLoginTarget = null },
+                    onSuccess = {
+                        omniLoginTarget = null
+                    },
+                )
+            }
+            return@CompositionLocalProvider
+        }
+        // When lockedCoreMode == CoreMode.BILI_ONLY, render the pure original BiliGlass UI with no external site entries.
         TvOverlayHost(
-            overlayVisible = updateOverlayOpen || upOverlayOpen,
+            overlayVisible = updateOverlayOpen || upOverlayOpen || omniChannelOverlayOpen,
             onDismissOverlay = {
-                if (upOverlayOpen) {
+                if (omniChannelOverlayOpen) {
+                    onDismissOmniChannel()
+                } else if (upOverlayOpen) {
                     onDismissUpSpace()
                 } else {
                     downloadJob?.cancel()
@@ -378,7 +562,94 @@ private fun AerialMainRoot(
                                 label = "tabCrossfade",
                             ) { tab ->
                                 when (tab) {
-                                    MainTab.Home -> HomeFeedPage(onPlayVideo = onPlayVideo, onCoverFocused = { focusedCover = it })
+                                    MainTab.Home -> if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform == OmniPlatform.Douyin) {
+                                        OmniDouyinFeedPlayer(
+                                            omniReady = omniReady,
+                                            omniStarting = omniStarting,
+                                            omniError = omniError,
+                                            onRetryOmni = {
+                                                omniError = null
+                                                omniReady = false
+                                                omniStarting = true
+                                                updateScope.launch {
+                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                    if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
+                                                        omniReady = true
+                                                    } else {
+                                                        omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
+                                                    }
+                                                    omniStarting = false
+                                                }
+                                            },
+                                            onExitToNavRail = { runCatching { navRailFocusRequester.requestFocus() } },
+                                            onOpenChannel = { authorId, authorName ->
+                                                onOpenOmniChannel(
+                                                    PendingOmniChannel(
+                                                        mode = "douyin",
+                                                        authorId = authorId,
+                                                        name = authorName,
+                                                    ),
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        HomeFeedPage(
+                                            onPlayVideo = onPlayVideo,
+                                            onCoverFocused = { focusedCover = it },
+                                            activePlatformId = if (lockedCoreMode == CoreMode.OMNI_CORE) activePlatform.id else "bili",
+                                            // Top platform switcher bar intentionally removed in v1.1; switch via sidebar avatar or My page
+                                            omniPlatforms = emptyList(),
+                                            omniReady = omniReady,
+                                            omniStarting = omniStarting,
+                                            omniError = omniError,
+                                            onRetryOmni = {
+                                                omniError = null
+                                                omniReady = false
+                                                omniStarting = true
+                                                updateScope.launch {
+                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                    if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
+                                                        omniReady = true
+                                                    } else {
+                                                        omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
+                                                    }
+                                                    omniStarting = false
+                                                }
+                                            },
+                                            onPlayOmniVideo = onPlayOmniVideo,
+                                        )
+                                    }
+                                    MainTab.Shorts -> OmniShortsPage(
+                                        omniReady = omniReady,
+                                        omniStarting = omniStarting,
+                                        omniError = omniError,
+                                        onRetryOmni = {
+                                            omniError = null
+                                            omniReady = false
+                                            omniStarting = true
+                                            updateScope.launch {
+                                                val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
+                                                    omniReady = true
+                                                } else {
+                                                    omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
+                                                }
+                                                omniStarting = false
+                                            }
+                                        },
+                                        onExitToNavRail = { runCatching { navRailFocusRequester.requestFocus() } },
+                                        onOpenChannel = { authorId, authorName ->
+                                            onOpenOmniChannel(
+                                                PendingOmniChannel(
+                                                    mode = "youtube",
+                                                    authorId = authorId,
+                                                    name = authorName,
+                                                ),
+                                            )
+                                        },
+                                        onPlayOmniVideo = onPlayOmniVideo,
+                                        onCoverFocused = { focusedCover = it },
+                                    )
                                     MainTab.Dynamic -> DynamicFeedPage(
                                         account = account,
                                         onPlayVideo = onPlayVideo,
@@ -393,18 +664,48 @@ private fun AerialMainRoot(
                                         leftExitRequester = navRailFocusRequester,
                                     )
                                     MainTab.Live -> LiveFeedPage(onPlayLive = onPlayLive, onCoverFocused = { focusedCover = it })
-                                    MainTab.Search -> SearchPage(
-                                        onPlayVideo = onPlayVideo,
-                                        onPlayEpisode = onPlayEpisode,
-                                        onPlayLive = onPlayLive,
-                                        onCoverFocused = { focusedCover = it },
-                                    )
-                                    MainTab.My -> MyLibraryPage(
-                                        account = account,
-                                        onPlayVideo = onPlayVideo,
-                                        onCoverFocused = { focusedCover = it },
-                                        onOpenLogin = onOpenLogin,
-                                    )
+                                    MainTab.Search -> if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili) {
+                                        OmniSearchPage(
+                                            platformId = activePlatform.id,
+                                            platformLabel = activePlatform.label,
+                                            omniReady = omniReady,
+                                            onPlayOmniVideo = onPlayOmniVideo,
+                                            onCoverFocused = { focusedCover = it },
+                                        )
+                                    } else {
+                                        SearchPage(
+                                            onPlayVideo = onPlayVideo,
+                                            onPlayEpisode = onPlayEpisode,
+                                            onPlayLive = onPlayLive,
+                                            onCoverFocused = { focusedCover = it },
+                                        )
+                                    }
+                                    MainTab.My -> if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili) {
+                                        OmniMinePage(
+                                            platformId = activePlatform.id,
+                                            platformLabel = activePlatform.label,
+                                            onOpenLogin = { omniLoginTarget = activePlatform.id to activePlatform.label },
+                                            onOpenPlatformPicker = { showPlatformPicker = true },
+                                            onPlayOmniVideo = onPlayOmniVideo,
+                                            onCoverFocused = { focusedCover = it },
+                                            onAuthChanged = {
+                                                omniReady = false
+                                                omniStarting = true
+                                                updateScope.launch {
+                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                    omniReady = cfg != null && cfg.error.isBlank()
+                                                    omniStarting = false
+                                                }
+                                            },
+                                        )
+                                    } else {
+                                        MyLibraryPage(
+                                            account = account,
+                                            onPlayVideo = onPlayVideo,
+                                            onCoverFocused = { focusedCover = it },
+                                            onOpenLogin = onOpenLogin,
+                                        )
+                                    }
                                     MainTab.Settings -> MasterDetailSettingsPage(
                                         ambientEnabled = ambientEnabled,
                                         onAmbientChanged = { ambientEnabled = it },
@@ -429,6 +730,18 @@ private fun AerialMainRoot(
                                         },
                                         onOpenLogin = onOpenLogin,
                                         onLogout = onLogout,
+                                        isOmniCore = lockedCoreMode == CoreMode.OMNI_CORE,
+                                        onOmniAuthChanged = {
+                                            if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili) {
+                                                omniReady = false
+                                                omniStarting = true
+                                                updateScope.launch {
+                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                    omniReady = cfg != null && cfg.error.isBlank()
+                                                    omniStarting = false
+                                                }
+                                            }
+                                        },
                                         checkingUpdate = checkingUpdate,
                                         updateStatusText = updateStatusText,
                                         onCheckUpdate = { triggerUpdateCheck(silent = false) },
@@ -458,26 +771,56 @@ private fun AerialMainRoot(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
                                     // Brand / Account Avatar Pill at top of floating island
+                                    val isExternalPlatform = lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili
+                                    val badgeColor = when {
+                                        !isExternalPlatform -> GlassPalette.BiliPink
+                                        activePlatform == OmniPlatform.YouTube -> Color(0xFFFF0033)
+                                        activePlatform == OmniPlatform.Douyin -> Color(0xFFFE2C55)
+                                        else -> Color(0xFFFF4D4F)
+                                    }
+                                    val badgeInteraction = remember { MutableInteractionSource() }
+                                    val badgeFocused by badgeInteraction.collectIsFocusedAsState()
                                     Box(
                                         modifier = Modifier
                                             .size(38.dp)
                                             .clip(CircleShape)
-                                            .background(GlassPalette.BiliPink.copy(alpha = 0.22f)),
+                                            .background(if (badgeFocused) Color.White else badgeColor.copy(alpha = 0.22f))
+                                            .then(
+                                                if (lockedCoreMode == CoreMode.OMNI_CORE) {
+                                                    Modifier.tvInteractive(badgeInteraction, onClick = { showPlatformPicker = true })
+                                                } else {
+                                                    Modifier
+                                                },
+                                            ),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        if (!account.face.isNullOrBlank()) {
+                                        if (!isExternalPlatform && !account.face.isNullOrBlank()) {
                                             BiliAsyncImage(
                                                 url = account.face,
                                                 resizeSuffix = "@96w_96h_1c.webp",
                                                 modifier = Modifier.fillMaxSize().clip(CircleShape),
                                             )
                                         } else {
-                                            BasicText("B", style = GlassType.Title.copy(color = GlassPalette.BiliPink))
+                                            val badgeGlyph = when {
+                                                !isExternalPlatform -> "B"
+                                                activePlatform == OmniPlatform.YouTube -> "Y"
+                                                activePlatform == OmniPlatform.Douyin -> "抖"
+                                                else -> "紅"
+                                            }
+                                            BasicText(badgeGlyph, style = GlassType.Title.copy(color = badgeColor))
                                         }
                                     }
                                     Spacer(Modifier.height(4.dp))
 
-                                    MainTab.entries.forEachIndexed { idx, tab ->
+                                    val visibleTabs = when {
+                                        isExternalPlatform && activePlatform == OmniPlatform.YouTube ->
+                                            listOf(MainTab.Home, MainTab.Shorts, MainTab.Search, MainTab.My, MainTab.Settings)
+                                        isExternalPlatform ->
+                                            listOf(MainTab.Home, MainTab.Search, MainTab.My, MainTab.Settings)
+                                        else ->
+                                            listOf(MainTab.Home, MainTab.Dynamic, MainTab.Bangumi, MainTab.Live, MainTab.Search, MainTab.My, MainTab.Settings)
+                                    }
+                                    visibleTabs.forEachIndexed { idx, tab ->
                                         NavRailItem(
                                             tab = tab,
                                             selected = activeTab == tab,
@@ -487,7 +830,7 @@ private fun AerialMainRoot(
                                                 .focusProperties {
                                                     left = FocusRequester.Cancel
                                                     if (idx == 0) up = FocusRequester.Cancel
-                                                    if (idx == MainTab.entries.lastIndex) down = FocusRequester.Cancel
+                                                    if (idx == visibleTabs.lastIndex) down = FocusRequester.Cancel
                                                     if (activeTab == MainTab.Bangumi) right = contentFirstFocusRequester
                                                 },
                                         )
@@ -501,7 +844,23 @@ private fun AerialMainRoot(
             overlay = { initialFocus ->
                 val info = availableUpdate
                 val upTarget = pendingUpSpace
-                if (upOverlayOpen && upTarget != null) {
+                val channelTarget = pendingOmniChannel
+                if (omniChannelOverlayOpen && channelTarget != null) {
+                    OmniChannelPage(
+                        mode = channelTarget.mode,
+                        authorId = channelTarget.authorId,
+                        initName = channelTarget.name,
+                        initAvatar = channelTarget.avatar,
+                        onBack = {
+                            onDismissOmniChannel()
+                            runCatching { navRailFocusRequester.requestFocus() }
+                        },
+                        onPlayOmniVideo = { item, queue ->
+                            onDismissOmniChannel()
+                            onPlayOmniVideo(item, queue)
+                        },
+                    )
+                } else if (upOverlayOpen && upTarget != null) {
                     AerialUpChannelPage(
                         mid = upTarget.mid,
                         initName = upTarget.name,
@@ -563,7 +922,7 @@ private fun AerialMainRoot(
                                     )
                                 }
                                 val targetUrl = info.releaseHtmlUrl.ifBlank {
-                                    "https://github.com/hobert03/BiliGlass/releases/latest"
+                                    "https://github.com/hobert03/GlassTV/releases/latest"
                                 }
                                 val hasApkAsset = info.downloadUrl.isNotBlank()
                                 var showUrlFallback by remember(targetUrl) { mutableStateOf(!hasApkAsset) }
@@ -733,6 +1092,26 @@ private fun AerialMainRoot(
                 }
             },
         )
+        val pendingMainLogin = omniLoginTarget
+        if (pendingMainLogin != null && lockedCoreMode == CoreMode.OMNI_CORE) {
+            OmniLoginDialog(
+                mode = pendingMainLogin.first,
+                modeLabel = pendingMainLogin.second,
+                onDismiss = { omniLoginTarget = null },
+                onSuccess = {
+                    omniLoginTarget = null
+                    if (activePlatform != OmniPlatform.Bili) {
+                        omniReady = false
+                        omniStarting = true
+                        updateScope.launch {
+                            val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                            omniReady = cfg != null && cfg.error.isBlank()
+                            omniStarting = false
+                        }
+                    }
+                },
+            )
+        }
     }
 }
 

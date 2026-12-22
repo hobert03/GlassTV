@@ -41,6 +41,7 @@ enum class GlassIcon {
     List,
     History,
     Clock,
+    Shorts,
 }
 
 @Composable
@@ -297,6 +298,23 @@ fun GlassGlyph(
                 drawCircle(tint, radius = w * 0.35f, center = Offset(w * 0.50f, h * 0.50f), style = stroke)
                 drawLine(tint, Offset(w * 0.50f, h * 0.50f), Offset(w * 0.50f, h * 0.30f), sw, StrokeCap.Round)
                 drawLine(tint, Offset(w * 0.50f, h * 0.50f), Offset(w * 0.66f, h * 0.58f), sw, StrokeCap.Round)
+            }
+
+            GlassIcon.Shorts -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.25f, h * 0.12f),
+                    size = Size(w * 0.50f, h * 0.76f),
+                    cornerRadius = CornerRadius(w * 0.14f),
+                    style = stroke,
+                )
+                val tri = Path().apply {
+                    moveTo(w * 0.44f, h * 0.39f)
+                    lineTo(w * 0.62f, h * 0.50f)
+                    lineTo(w * 0.44f, h * 0.61f)
+                    close()
+                }
+                drawPath(tri, tint)
             }
         }
     }

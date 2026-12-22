@@ -1,5 +1,6 @@
 package blbl.cat3399.aerial.ui
 
+import android.app.ActivityManager
 import android.content.Context
 import blbl.cat3399.aerial.audio.DolbyDecoderMode
 import blbl.cat3399.aerial.audio.DolbyVisionPolicy
@@ -14,8 +15,15 @@ import blbl.cat3399.ui.theme.AccentColorStyle
 import blbl.cat3399.ui.theme.BiliGlassThemeStyle
 import blbl.cat3399.ui.theme.RenderEffectTier
 
+enum class CoreMode {
+    BILI_ONLY,
+    OMNI_CORE,
+}
+
 object AerialPrefs {
     private const val FILE = "aerial_bili_prefs"
+    const val KEY_CORE_MODE = "core_mode"
+    const val KEY_CORE_LOCKED = "core_locked"
     private const val KEY_DOLBY_MODE = "dolby_decoder_mode"
     private const val KEY_DV_POLICY = "dolby_vision_policy"
     private const val KEY_VISUAL_STYLE = "visual_style"
@@ -33,10 +41,29 @@ object AerialPrefs {
     private const val KEY_DM_AREA = "dm_area"
     private const val KEY_FIRST_RUN_PROFILE_APPLIED = "first_run_device_profile_applied"
     private const val KEY_LAST_UPDATE_CHECK_AT_MS = "last_update_check_at_ms"
+    private const val KEY_LITE_PERFORMANCE_MODE = "lite_performance_mode"
     const val UPDATE_CHECK_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
 
     private fun sp(context: Context) =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun getLockedCoreMode(context: Context): CoreMode? {
+        val prefs = sp(context)
+        if (!prefs.getBoolean(KEY_CORE_LOCKED, false)) return null
+        val raw = prefs.getString(KEY_CORE_MODE, null) ?: return null
+        return runCatching { CoreMode.valueOf(raw) }.getOrNull()
+    }
+
+    @Synchronized
+    fun lockCoreModeOnce(context: Context, mode: CoreMode): Boolean {
+        val prefs = sp(context)
+        if (prefs.getBoolean(KEY_CORE_LOCKED, false)) return false
+        return prefs.edit()
+            .putString(KEY_CORE_MODE, mode.name)
+            .putBoolean(KEY_CORE_LOCKED, true)
+            .commit()
+    }
 
     fun getDolbyDecoderMode(context: Context): DolbyDecoderMode =
         DolbyDecoderMode.fromPref(sp(context).getString(KEY_DOLBY_MODE, DolbyDecoderMode.PREFER_FFMPEG.prefValue))
@@ -141,6 +168,23 @@ object AerialPrefs {
 
     fun setLastUpdateCheckAtMs(context: Context, timestampMs: Long) {
         sp(context).edit().putLong(KEY_LAST_UPDATE_CHECK_AT_MS, timestampMs).apply()
+    }
+
+    /**
+     * Lite performance mode for low-RAM TV boxes:
+     * defaults to system [ActivityManager.isLowRamDevice] until explicitly toggled.
+     */
+    fun isLitePerformanceMode(context: Context): Boolean {
+        val prefs = sp(context)
+        if (prefs.contains(KEY_LITE_PERFORMANCE_MODE)) {
+            return prefs.getBoolean(KEY_LITE_PERFORMANCE_MODE, false)
+        }
+        val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        return am?.isLowRamDevice == true
+    }
+
+    fun setLitePerformanceMode(context: Context, enabled: Boolean) {
+        sp(context).edit().putBoolean(KEY_LITE_PERFORMANCE_MODE, enabled).apply()
     }
 
     fun isMatchFrameRateEnabled(context: Context): Boolean =

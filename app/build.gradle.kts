@@ -18,11 +18,15 @@ android {
     }
 
     defaultConfig {
-        applicationId = "blbl.cat3399"
+        applicationId = "blbl.cat3399.glasstv"
         minSdk = 21
         targetSdk = 34
-        versionCode = (project.findProperty("overrideVersionCode") as String?)?.toIntOrNull() ?: 49
-        versionName = (project.findProperty("overrideVersionName") as String?) ?: "3.2.0"
+        versionCode = 2
+        versionName = "1.1"
+
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
 
         vectorDrawables {
             useSupportLibrary = true

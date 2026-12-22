@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +66,14 @@ import blbl.cat3399.aerial.glass.GlassThemeMode
 import blbl.cat3399.aerial.glass.GlassType
 import blbl.cat3399.aerial.glass.GlassVisualStyle
 import blbl.cat3399.core.device.DeviceProfileEngine
+import blbl.cat3399.omni.OmniAuthStatus
+import blbl.cat3399.omni.OmniCoreClient
+import blbl.cat3399.omni.OmniCoreManager
+import blbl.cat3399.omni.OmniLoginDialog
 import blbl.cat3399.player.hdr.DisplayHdrCapabilityTier
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import blbl.cat3399.player.hdr.HdrCompatEngine
 import blbl.cat3399.player.hdr.HdrDeviceProfile
 import blbl.cat3399.ui.theme.AccentColorStyle
@@ -93,6 +101,8 @@ fun MasterDetailSettingsPage(
     onAccentColorStyleChanged: (AccentColorStyle) -> Unit = {},
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
+    isOmniCore: Boolean = false,
+    onOmniAuthChanged: () -> Unit = {},
     checkingUpdate: Boolean,
     updateStatusText: String?,
     onCheckUpdate: () -> Unit,
@@ -544,6 +554,14 @@ fun MasterDetailSettingsPage(
                             }
                         }
 
+                        // Strictly hidden in BILI_ONLY mode (zero OmniCoreManager calls)
+                        if (isOmniCore) {
+                            OmniAccountsSettingsSection(
+                                isGapps = isGapps,
+                                onAuthChanged = onOmniAuthChanged,
+                            )
+                        }
+
                         SettingsInnerCard(
                             title = "關於版本",
                             subtitle = "BiliGlass v${BuildConfig.VERSION_NAME} · GPL-3.0 · github.com/hobert03/BiliGlass",
@@ -575,6 +593,104 @@ private fun DiagRow(label: String, value: String, labelColor: Color, valueColor:
             style = GlassType.Caption.copy(color = valueColor),
             softWrap = true,
             modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OmniAccountsSettingsSection(
+    isGapps: Boolean,
+    onAuthChanged: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val client = remember(context) { OmniCoreClient(context) }
+    var statuses by remember { mutableStateOf<Map<String, OmniAuthStatus>>(emptyMap()) }
+    var loginTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var busyMode by remember { mutableStateOf<String?>(null) }
+
+    fun refreshStatuses() {
+        scope.launch {
+            val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+            if (cfg == null || cfg.error.isNotBlank()) return@launch
+            runCatching { client.getAuthStatus() }.onSuccess { statuses = it }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (OmniCoreManager.isLoaded()) {
+            runCatching { client.getAuthStatus() }.onSuccess { statuses = it }
+        }
+    }
+
+    val targets = listOf(
+        "youtube" to "YouTube",
+        "douyin" to "抖音",
+        "hongguo" to "紅果短劇",
+    )
+
+    SettingsInnerCard(
+        title = "外站帳號管理",
+        subtitle = "僅聚合核心可用 · 支援掃碼 / Device Code / Cookie 匯入",
+        isGapps = isGapps,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            targets.forEach { (mode, label) ->
+                val st = statuses[mode]
+                val statusLabel = when {
+                    st?.signedIn == true -> "已登入${if (st.account.isNotBlank()) " · ${st.account}" else ""}"
+                    else -> "未登入"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        BasicText(label, style = GlassType.Body)
+                        BasicText(statusLabel, style = GlassType.Caption)
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (st?.signedIn == true) {
+                            SettingsRadioPill(
+                                text = if (busyMode == mode) "登出中..." else "登出",
+                                selected = false,
+                                onClick = {
+                                    if (busyMode != null) return@SettingsRadioPill
+                                    busyMode = mode
+                                    scope.launch {
+                                        runCatching { client.logout(mode) }
+                                        busyMode = null
+                                        refreshStatuses()
+                                        onAuthChanged()
+                                    }
+                                },
+                            )
+                        } else {
+                            SettingsRadioPill(
+                                text = "登入",
+                                selected = true,
+                                onClick = { loginTarget = mode to label },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val pending = loginTarget
+    if (pending != null) {
+        OmniLoginDialog(
+            mode = pending.first,
+            modeLabel = pending.second,
+            onDismiss = { loginTarget = null },
+            onSuccess = {
+                loginTarget = null
+                refreshStatuses()
+                onAuthChanged()
+            },
         )
     }
 }

@@ -215,7 +215,8 @@ fun GlassVideoCard(
             BasicText(
                 text = buildString {
                     append(card.ownerName.ifBlank { "UP 主" })
-                    val ts = formatBiliTimestamp(card.pubDate ?: 0L)
+                    val ts = card.pubDateText?.takeIf { it.isNotBlank() }
+                        ?: formatBiliTimestamp(card.pubDate ?: 0L)
                     if (ts.isNotEmpty()) append(" · $ts")
                 },
                 style = GlassType.Caption.copy(

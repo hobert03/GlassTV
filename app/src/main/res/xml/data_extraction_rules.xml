@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- Exclude core mode lock state so cloud restore never carries over a locked core selection -->
+        <exclude domain="sharedpref" path="aerial_bili_prefs.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <!-- Exclude core mode lock state so device-to-device transfer never carries over a locked core selection -->
+        <exclude domain="sharedpref" path="aerial_bili_prefs.xml" />
+    </device-transfer>
+</data-extraction-rules>
