@@ -16,8 +16,8 @@
 
 ### 1. 雙核隔離架構（`BILI_ONLY` / `OMNI_CORE`）
 - **純淨 B 站模式（`BILI_ONLY`）**：完整保留原版 BiliGlass 體驗，零外站 `.so` 載入、零 WebView、跳過平台選擇頁並隱藏所有外站介面；完整維持 B 站原生杜比視界（Dolby Vision）、杜比全景聲（Dolby Atmos）、HDR 與彈幕播片鏈路。
-- **多平台模式（`OMNI_CORE`）**：透過輕量化三平台 Go Core 按需支援 **B 站、YouTube、抖音、紅果短劇**。每次冷啟動呈現 Liquid Glass 風格平台選擇頁；進入 B 站時依然零啟動外站核心。
-
+- **多平台模式（`OMNI_CORE`）**：基於 [MyDouyin](https://github.com/margbug01/MyDouyin) 修改及移植而成的輕量化三平台 Go Core，按需支援 **B 站、YouTube、抖音、紅果短劇**。每次冷啟動呈現 Liquid Glass 風格平台選擇頁；進入 B 站時依然零啟動外站核心。
+- **外站核心**：基於 [MyDouyin](https://github.com/margbug01/MyDouyin) 修改及移植的精簡 Go Core（JNI `libmydouyin_core.so`，僅於 `OMNI_CORE` 外站模式載入）
 ### 2. 雙軌播放器分流
 - **軌道 A（16:9 橫屏）**：B 站、YouTube 16:9 影片與紅果橫屏劇集復用 BiliGlass 橫屏播放器，外站自動隱藏無效控件並保留清晰度切換、倍速、字幕、外站評論與 100 集分段選集。
 - **軌道 B（9:16 豎屏）**：抖音、YouTube Shorts 與紅果豎屏短劇自動切換專屬豎屏沉浸式播放器，支援上下鍵連刷、右側液態玻璃旁觀態膠囊、評論抽屜、推薦佇列及遙控數字鍵直跳集數。
