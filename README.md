@@ -7,8 +7,6 @@
 [![UI](https://img.shields.io/badge/UI-Jetpack%20Compose%20for%20TV-4285F4)](https://github.com/hobert03/GlassTV)
 [![Player](https://img.shields.io/badge/Player-Media3%20ExoPlayer-FF6F00)](https://github.com/hobert03/GlassTV)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-> ⏳ **遷移與文件更新公告**  
-> 專案剛由原 **BiliGlass** 更名並遷移至本倉庫。由於時間關係與移庫整理作業，部分附屬文件、截圖預覽（`example-pic`）、更新日誌（`CHANGELOG.md`）與第三方聲明（`THIRD_PARTY_NOTICES.md`）的同步更新與上傳將稍作延遲，後續會陸續補齊。最新版安裝包請直接前往 [Releases](https://github.com/hobert03/GlassTV/releases) 下載。
 
 ---
 
