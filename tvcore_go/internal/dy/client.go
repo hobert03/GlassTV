@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"douyin/internal/media"
+	"douyin/internal/netproxy"
 	"douyin/internal/sign"
 )
 
@@ -752,16 +753,22 @@ func New() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{}
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		tr = dt.Clone()
-	}
-	return NewAt(dir, tr)
+	return NewAt(dir, netproxy.SharedDirectTransport())
 }
 
 func NewAt(configDir string, tr *http.Transport) (*Client, error) {
-	tr.MaxIdleConns = 32
-	tr.MaxIdleConnsPerHost = 16
+	if tr == nil {
+		tr = netproxy.SharedDirectTransport()
+	}
+	if tr != netproxy.SharedDirectTransport() {
+		tr.ForceAttemptHTTP2 = true
+		if tr.MaxIdleConns < 32 {
+			tr.MaxIdleConns = 32
+		}
+		if tr.MaxIdleConnsPerHost < 16 {
+			tr.MaxIdleConnsPerHost = 16
+		}
+	}
 	c := &Client{http: &http.Client{Timeout: 60 * time.Second, Transport: tr}, signer: sign.New(ua), configDir: configDir}
 	err := c.ReloadCookies()
 	if err == nil {

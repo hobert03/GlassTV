@@ -18,6 +18,7 @@ import (
 
 	"douyin/internal/hub"
 	"douyin/internal/netproxy"
+	"douyin/internal/yt"
 )
 
 const version = "tvcore-1"
@@ -76,6 +77,20 @@ func (c *Core) routes() http.Handler {
 	mode("POST /api/v1/auth/{mode}/logout", c.logout)
 	h("GET /api/v1/settings", c.getSettings)
 	mode("PUT /api/v1/settings", c.putSettings)
+	h("GET /api/locale", c.getLocale)
+	h("GET /api/v1/locale", c.getLocale)
+	mode("POST /api/locale", c.setLocale)
+	mode("POST /api/v1/locale", c.setLocale)
+	h("POST /api/warmup", c.warmup)
+	h("POST /api/v1/warmup", c.warmup)
+	mode("GET /api/preresolve", c.getPreResolve)
+	mode("GET /api/v1/preresolve", c.getPreResolve)
+	mode("POST /api/preresolve", c.postPreResolve)
+	mode("POST /api/v1/preresolve", c.postPreResolve)
+	mode("GET /api/youtube/library", c.ytLibrary)
+	mode("GET /api/v1/youtube/library", c.ytLibrary)
+	mode("POST /api/youtube/watchtime", c.ytWatchtime)
+	mode("POST /api/v1/youtube/watchtime", c.ytWatchtime)
 	h("POST /api/v1/native/proxy", c.nativeProxy)
 	mux.HandleFunc("GET /api/v1/events", c.ws(c.env.events.serve))
 	mux.HandleFunc("GET /api/v1/native/bridge", c.ws(c.env.bridge.serve))
@@ -806,7 +821,201 @@ func (c *Core) applySettings(patch []byte) (Settings, error) {
 			}
 		}
 	}
+	if old.Locale != cur.Locale {
+		c.applyLocaleToLoadedModes(cur.Locale)
+	}
 	return cur, nil
+}
+
+func (c *Core) applyLocaleToLoadedModes(code string) {
+	if l := c.lazyModeOf(ModeYouTube); l != nil {
+		if a := l.loaded(); a != nil {
+			if ym, ok := a.(*ytMode); ok {
+				ym.SetLocale(code)
+			}
+		}
+	}
+}
+
+func (c *Core) getLocale(*http.Request) (any, error) {
+	prof := yt.ResolveLocale(c.env.settings.Get().Locale)
+	return map[string]any{
+		"locale":         prof.Code,
+		"hl":             prof.HL,
+		"gl":             prof.GL,
+		"acceptLanguage": prof.AcceptLanguage,
+		"targetLang":     yt.SubtitleTargetLang(prof.Code),
+		"supported":      yt.SupportedLocales(),
+	}, nil
+}
+
+func (c *Core) setLocale(r *http.Request) (any, error) {
+	var body struct {
+		Locale string `json:"locale"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		return nil, err
+	}
+	_, cur, err := c.env.settings.SetLocale(body.Locale)
+	if err != nil {
+		return nil, err
+	}
+	c.applyLocaleToLoadedModes(cur.Locale)
+	prof := yt.ResolveLocale(cur.Locale)
+	return map[string]any{
+		"ok":             true,
+		"locale":         prof.Code,
+		"hl":             prof.HL,
+		"gl":             prof.GL,
+		"acceptLanguage": prof.AcceptLanguage,
+		"targetLang":     yt.SubtitleTargetLang(prof.Code),
+		"cacheCleared":   true,
+	}, nil
+}
+
+func (c *Core) warmup(r *http.Request) (any, error) {
+	var body struct {
+		Targets []string `json:"targets"`
+		Hosts   []string `json:"hosts"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body)
+	}
+	hosts := append([]string(nil), body.Hosts...)
+	if len(hosts) == 0 {
+		targets := body.Targets
+		if len(targets) == 0 {
+			targets = []string{"douyin", "hongguo"}
+		}
+		for _, t := range targets {
+			if urls, ok := netproxy.DefaultWarmupTargets[strings.ToLower(strings.TrimSpace(t))]; ok {
+				hosts = append(hosts, urls...)
+			}
+		}
+	}
+	// Pre-build shared HTTP/2 keep-alive transport and kick off background
+	// pre-handshake without blocking the caller.
+	tr := netproxy.SharedDirectTransport()
+	netproxy.WarmupAsync(tr, hosts)
+	return map[string]any{
+		"ok":      true,
+		"started": true,
+		"targets": hosts,
+	}, nil
+}
+
+func (c *Core) getPreResolve(r *http.Request) (any, error) {
+	q := r.URL.Query()
+	src, ok := c.parseMode(q.Get("source"))
+	if !ok || (src != ModeDouyin && src != ModeHongguo) {
+		return nil, errBadRequest("仅支持 douyin 或 hongguo 预解析")
+	}
+	id := strings.TrimSpace(q.Get("id"))
+	epID := strings.TrimSpace(q.Get("episodeId"))
+	quality := strings.TrimSpace(q.Get("quality"))
+	if c.preResolve == nil {
+		return map[string]any{"cached": false}, nil
+	}
+	for _, key := range []string{
+		preResolveKey(src, id, epID, quality),
+		preResolveKey(src, id, epID, ""),
+	} {
+		if entry, hit := c.preResolve.Get(key); hit {
+			return entry, nil
+		}
+	}
+	return map[string]any{"cached": false}, nil
+}
+
+func (c *Core) postPreResolve(r *http.Request) (any, error) {
+	var req PreResolveRequest
+	if err := decodeBody(r, &req); err != nil {
+		return nil, err
+	}
+	if req.Source != ModeDouyin && req.Source != ModeHongguo {
+		return nil, errBadRequest("仅支持 douyin 或 hongguo 预解析")
+	}
+	key := preResolveKey(req.Source, req.ID, req.EpisodeID, req.Quality)
+	if c.preResolve != nil {
+		if hit, ok := c.preResolve.Get(key); ok {
+			return hit, nil
+		}
+	}
+	a, err := c.modeLocked(req.Source)
+	if err != nil {
+		return nil, err
+	}
+	var entry PreResolveEntry
+	switch m := a.(type) {
+	case *dyMode:
+		entry, err = m.PreResolve(r.Context(), req)
+	case *hongguoMode:
+		entry, err = m.PreResolve(r.Context(), req)
+	default:
+		return nil, ErrUnsupported("当前模式不支持预解析")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.preResolve != nil {
+		entry = c.preResolve.Put(key, entry)
+		if entry.EpisodeID != "" && entry.EpisodeID != req.EpisodeID {
+			c.preResolve.Put(preResolveKey(req.Source, req.ID, entry.EpisodeID, req.Quality), entry)
+		}
+	}
+	return entry, nil
+}
+
+func (c *Core) youtube() (*ytMode, error) {
+	a, err := c.modeLocked(ModeYouTube)
+	if err != nil {
+		return nil, err
+	}
+	ym, ok := a.(*ytMode)
+	if !ok {
+		return nil, ErrUnsupported("YouTube 尚未接入")
+	}
+	return ym, nil
+}
+
+func (c *Core) ytLibrary(r *http.Request) (any, error) {
+	ym, err := c.youtube()
+	if err != nil {
+		return nil, err
+	}
+	q := r.URL.Query()
+	section := firstNonEmptyString(q.Get("section"), q.Get("browseId"))
+	return ym.LibrarySection(r.Context(), section, q.Get("cursor"))
+}
+
+func (c *Core) ytWatchtime(r *http.Request) (any, error) {
+	ym, err := c.youtube()
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		VideoID     string  `json:"videoId"`
+		ID          string  `json:"id"`
+		PositionSec float64 `json:"positionSec"`
+		DurationSec float64 `json:"durationSec"`
+		Playing     *bool   `json:"playing"`
+		Finished    bool    `json:"finished"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		return nil, err
+	}
+	vid := firstNonEmptyString(body.VideoID, body.ID)
+	if vid == "" {
+		return nil, errBadRequest("缺少 videoId")
+	}
+	playing := !body.Finished
+	if body.Playing != nil {
+		playing = *body.Playing
+	}
+	if err := ym.ReportWatchtime(r.Context(), vid, body.PositionSec, body.DurationSec, playing); err != nil {
+		return nil, ym.err(err)
+	}
+	return map[string]bool{"ok": true}, nil
 }
 
 func (c *Core) nativeProxy(r *http.Request) (any, error) {

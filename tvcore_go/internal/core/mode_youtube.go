@@ -23,7 +23,190 @@ func init() { constructors[ModeYouTube] = newYTMode }
 // newYTService builds the YouTube client; tests swap in a fake.
 var newYTService = func(cfg yt.Config) yt.Service { return yt.New(cfg) }
 
-const ytTimeout = 25 * time.Second
+const (
+	ytTimeout           = 25 * time.Second
+	ytSeenVideoCap      = 1000
+	ytChannelSpreadWin  = 6
+	ytHomeMaxChainPages = 3
+	ytHomeCacheTTL      = 5 * time.Minute
+	ytTrackingCap       = 64
+	ytAuthHydrateBudget = 4 * time.Second
+)
+
+// seenVideoSet is a thread-safe bounded FIFO set of seen YouTube video IDs
+// used to strictly deduplicate home recommendations across pagination and
+// continuation tokens.
+type seenVideoSet struct {
+	mu    sync.Mutex
+	cap   int
+	set   map[string]struct{}
+	order []string
+}
+
+func newSeenVideoSet(capacity int) *seenVideoSet {
+	if capacity <= 0 {
+		capacity = ytSeenVideoCap
+	}
+	return &seenVideoSet{
+		cap: capacity,
+		set: make(map[string]struct{}, min(capacity, 256)),
+	}
+}
+
+func (s *seenVideoSet) FilterNew(vs []yt.Video) []yt.Video {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]yt.Video, 0, len(vs))
+	for _, v := range vs {
+		id := strings.TrimSpace(v.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := s.set[id]; dup {
+			continue
+		}
+		s.addLocked(id)
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *seenVideoSet) addLocked(id string) {
+	if _, exists := s.set[id]; exists {
+		return
+	}
+	if len(s.order) >= s.cap {
+		evict := s.order[0]
+		s.order = s.order[1:]
+		delete(s.set, evict)
+	}
+	s.set[id] = struct{}{}
+	s.order = append(s.order, id)
+}
+
+func (s *seenVideoSet) Has(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.set[id]
+	return ok
+}
+
+func (s *seenVideoSet) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.set)
+}
+
+func (s *seenVideoSet) Clear() {
+	s.mu.Lock()
+	clear(s.set)
+	s.order = nil
+	s.mu.Unlock()
+}
+
+// spreadByChannelAndShorts reorders videos with a lightweight greedy window
+// constraint (default window = 6) so consecutive items avoid repeating the
+// same channel or clustering Shorts back-to-back, while preserving all items.
+func spreadByChannelAndShorts(vs []yt.Video, window int) []yt.Video {
+	if len(vs) <= 2 || window <= 1 {
+		return vs
+	}
+	rem := make([]yt.Video, len(vs))
+	copy(rem, vs)
+	out := make([]yt.Video, 0, len(vs))
+
+	channelKey := func(v yt.Video) string {
+		if id := strings.TrimSpace(v.ChannelID); id != "" {
+			return "id:" + id
+		}
+		if a := strings.ToLower(strings.TrimSpace(v.Author)); a != "" {
+			return "name:" + a
+		}
+		return ""
+	}
+	recentHasChannel := func(key string) bool {
+		if key == "" {
+			return false
+		}
+		start := max(0, len(out)-(window-1))
+		for i := start; i < len(out); i++ {
+			if channelKey(out[i]) == key {
+				return true
+			}
+		}
+		return false
+	}
+	recentHasShort := func() bool {
+		start := max(0, len(out)-(window-1))
+		for i := start; i < len(out); i++ {
+			if out[i].IsShort {
+				return true
+			}
+		}
+		return false
+	}
+
+	for len(rem) > 0 {
+		pick := -1
+		// Pass 1: satisfy both channel spacing and Shorts spacing.
+		for i, v := range rem {
+			if recentHasChannel(channelKey(v)) {
+				continue
+			}
+			if v.IsShort && recentHasShort() {
+				continue
+			}
+			pick = i
+			break
+		}
+		// Pass 2: relax Shorts window to avoid consecutive Shorts while keeping channel spacing.
+		if pick < 0 {
+			lastShort := len(out) > 0 && out[len(out)-1].IsShort
+			for i, v := range rem {
+				if recentHasChannel(channelKey(v)) {
+					continue
+				}
+				if v.IsShort && lastShort {
+					continue
+				}
+				pick = i
+				break
+			}
+		}
+		// Pass 3: relax Shorts completely, keep channel spacing.
+		if pick < 0 {
+			for i, v := range rem {
+				if !recentHasChannel(channelKey(v)) {
+					pick = i
+					break
+				}
+			}
+		}
+		// Pass 4: all remaining items share recent channels; pick the one furthest back.
+		if pick < 0 {
+			bestIdx := 0
+			bestDist := -1
+			for i, v := range rem {
+				k := channelKey(v)
+				dist := len(out) + 1
+				for j := len(out) - 1; j >= 0; j-- {
+					if channelKey(out[j]) == k {
+						dist = len(out) - j
+						break
+					}
+				}
+				if dist > bestDist {
+					bestDist = dist
+					bestIdx = i
+				}
+			}
+			pick = bestIdx
+		}
+		out = append(out, rem[pick])
+		rem = append(rem[:pick], rem[pick+1:]...)
+	}
+	return out
+}
 
 // ytMode is MyYouTube: yt's InnerTube client, signing through ytSigner.
 type ytMode struct {
@@ -34,16 +217,26 @@ type ytMode struct {
 
 	allowAV1, preferH264 bool
 
-	mu       sync.Mutex
-	devCodes map[string]string // QR session → device code
-	comments map[string]string // video → its comments' first token
+	seen *seenVideoSet
+
+	mu           sync.Mutex
+	devCodes     map[string]string              // QR session → device code
+	comments     map[string]string              // video → its comments' first token
+	tracking     map[string]yt.PlaybackTracking // video → /player playbackTracking URLs
+	homeCache    []MediaCard                    // cached initial home page
+	homeNext     string                         // cached initial home continuation
+	homeCachedAt time.Time
+	homeLocale   string
+	lastHomeCont string // last continuation token for "换一批 / 加载更多"
 }
 
 func newYTMode(e *env) (adapter, error) {
 	av1 := media.SupportsAV1Hardware()
+	s := e.settings.Get()
 	cfg := yt.Config{
 		ProfileDir: e.profileDir, // where a companion's youtube-session.json lands
-		ProxyURL:   strings.TrimSpace(e.settings.Get().ProxyURL),
+		ProxyURL:   strings.TrimSpace(s.ProxyURL),
+		Locale:     s.Locale,
 		AllowAV1:   av1,
 		PreferH264: !av1,
 	}
@@ -51,8 +244,37 @@ func newYTMode(e *env) (adapter, error) {
 	return &ytMode{
 		e: e, svc: svc, sign: newYTSigner(e, svc),
 		allowAV1: av1, preferH264: !av1,
-		devCodes: map[string]string{}, comments: map[string]string{},
+		seen:     newSeenVideoSet(ytSeenVideoCap),
+		devCodes: map[string]string{},
+		comments: map[string]string{},
+		tracking: map[string]yt.PlaybackTracking{},
 	}, nil
+}
+
+// SetLocale hot-reloads YouTube's InnerTube locale and clears the home
+// recommendation memory cache and session dedup state.
+func (m *ytMode) SetLocale(code string) (yt.LocaleProfile, error) {
+	prof, err := m.svc.SetLocale(code)
+	if err != nil {
+		return prof, err
+	}
+	m.ClearHomeCache()
+	return prof, nil
+}
+
+// ClearHomeCache drops the in-memory home recommendation cache, continuation
+// cursor, and seenVideoIds session dedup set.
+func (m *ytMode) ClearHomeCache() {
+	if m.seen != nil {
+		m.seen.Clear()
+	}
+	m.mu.Lock()
+	m.homeCache = nil
+	m.homeNext = ""
+	m.homeCachedAt = time.Time{}
+	m.homeLocale = ""
+	m.lastHomeCont = ""
+	m.mu.Unlock()
 }
 
 func (m *ytMode) Info(context.Context) ModeInfo {
@@ -121,7 +343,20 @@ var ytTopics = map[string]string{
 
 // ytLibrary is 媒体库's shelves, each a library feed.
 var ytLibrary = []struct{ id, title string }{
-	{yt.BrowseHistory, "观看记录"}, {yt.BrowseWatchLater, "稍后观看"}, {yt.BrowseLiked, "赞过的视频"},
+	{yt.BrowseHistory, "观看记录"},
+	{yt.BrowseWatchLater, "稍后观看"},
+	{yt.BrowseLiked, "喜欢的视频"},
+	{yt.BrowsePlaylists, "播放清单"},
+	{yt.BrowseSubs, "订阅频道"},
+}
+
+func isKnownYTLibraryBrowseID(bid string) bool {
+	switch bid {
+	case yt.BrowseHistory, yt.BrowseWatchLater, yt.BrowseLiked, yt.BrowsePlaylists, yt.BrowseSubs:
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *ytMode) Channels(context.Context) ([]ChannelTab, error) { return ytChannels, nil }
@@ -132,13 +367,16 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	var fetch func(context.Context, string) (yt.FeedPage, error)
 	switch ch := q.Channel; ch {
 	case "", "home":
-		fetch = m.svc.Home
+		return m.homeFeed(ctx, q)
 	case "subs":
 		if !m.svc.HasSession() {
 			return FeedPage{}, ErrNeedLogin("登录 YouTube 后查看订阅")
 		}
 		fetch = m.svc.Subscriptions
 	case "library":
+		if sec := strings.TrimSpace(q.Filter.Get("section")); sec != "" {
+			return m.LibrarySection(ctx, sec, q.Cursor)
+		}
 		return m.library(ctx, q.Cursor)
 	default:
 		id, ok := ytTopics[ch]
@@ -154,14 +392,140 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	return FeedPage{Items: m.cards(p.Items), NextCursor: p.Continuation, HasMore: p.Continuation != ""}, nil
 }
 
-// library is 媒体库: its three shelves, or with a shelf's cursor
+// homeFeed fetches YouTube home recommendations with:
+// 1) In-memory cache for initial page (invalidated on locale hot-reload).
+// 2) Proper InnerTube continuation chaining for "换一批 / 加载更多" (refresh=1 or cursor!= "").
+// 3) Session-level bounded seenVideoIds dedup (cap 1000) across pages.
+// 4) Lightweight channel/Shorts spacing (window 6).
+func (m *ytMode) homeFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
+	curLocale := m.svc.Locale().Code
+	cursor := strings.TrimSpace(q.Cursor)
+	refresh := q.Filter.Get("refresh") == "1" || strings.EqualFold(q.Filter.Get("refresh"), "true") ||
+		q.Filter.Get("more") == "1" || strings.EqualFold(q.Filter.Get("more"), "true")
+	reset := q.Filter.Get("reset") == "1" || strings.EqualFold(q.Filter.Get("reset"), "true")
+
+	if reset {
+		m.ClearHomeCache()
+	}
+
+	// Serve cached initial home page when fresh and not explicitly refreshing/paging.
+	if cursor == "" && !refresh && !reset {
+		m.mu.Lock()
+		if len(m.homeCache) > 0 && m.homeLocale == curLocale && time.Since(m.homeCachedAt) < ytHomeCacheTTL {
+			items := append([]MediaCard(nil), m.homeCache...)
+			next := m.homeNext
+			m.mu.Unlock()
+			return FeedPage{Items: items, NextCursor: next, HasMore: next != ""}, nil
+		}
+		m.mu.Unlock()
+	}
+
+	// "换一批 / 加载更多" chains the last InnerTube continuation token instead of
+	// re-fetching the cold-start home payload.
+	if cursor == "" && refresh {
+		m.mu.Lock()
+		if m.homeLocale == curLocale && m.lastHomeCont != "" {
+			cursor = m.lastHomeCont
+		}
+		m.mu.Unlock()
+	}
+
+	var collected []yt.Video
+	nextCont := cursor
+	for attempt := 0; attempt < ytHomeMaxChainPages; attempt++ {
+		p, err := m.svc.Home(ctx, nextCont)
+		if err != nil {
+			if len(collected) > 0 {
+				break
+			}
+			return FeedPage{}, m.err(err)
+		}
+		nextCont = strings.TrimSpace(p.Continuation)
+		fresh := m.seen.FilterNew(p.Items)
+		collected = append(collected, fresh...)
+		if len(collected) > 0 || nextCont == "" {
+			break
+		}
+	}
+
+	spaced := spreadByChannelAndShorts(collected, ytChannelSpreadWin)
+	cards := m.cards(spaced)
+
+	m.mu.Lock()
+	if nextCont != "" {
+		m.lastHomeCont = nextCont
+	}
+	if q.Cursor == "" && !refresh {
+		m.homeCache = append([]MediaCard(nil), cards...)
+		m.homeNext = nextCont
+		m.homeCachedAt = time.Now()
+		m.homeLocale = curLocale
+	} else if m.homeLocale == "" {
+		m.homeLocale = curLocale
+	}
+	m.mu.Unlock()
+
+	return FeedPage{Items: cards, NextCursor: nextCont, HasMore: nextCont != ""}, nil
+}
+
+// LibrarySection returns one paginated YouTube library section:
+// FEhistory (history), WL/VLWL (watch later), LL/VLLL (liked),
+// FEplaylist_aggregation (playlists), or FEsubscriptions (subscriptions).
+func (m *ytMode) LibrarySection(ctx context.Context, section, cursor string) (FeedPage, error) {
+	if !m.svc.HasSession() {
+		return FeedPage{}, ErrNeedLogin("登录 YouTube 后查看媒体库")
+	}
+	if strings.TrimSpace(section) == "" && strings.TrimSpace(cursor) == "" {
+		return m.library(ctx, "")
+	}
+	bid := yt.NormalizeLibraryBrowseID(section)
+	if !isKnownYTLibraryBrowseID(bid) {
+		if b, cont, cut := strings.Cut(cursor, "|"); cut {
+			if nb := yt.NormalizeLibraryBrowseID(b); isKnownYTLibraryBrowseID(nb) {
+				bid = nb
+				cursor = cont
+			}
+		}
+	}
+	if !isKnownYTLibraryBrowseID(bid) {
+		return FeedPage{}, errBadRequest("不支持的 YouTube 媒体库分区：" + section)
+	}
+	var (
+		p   yt.FeedPage
+		err error
+	)
+	if bid == yt.BrowseSubs {
+		p, err = m.svc.Subscriptions(ctx, cursor)
+	} else {
+		p, err = m.svc.LibraryFeed(ctx, bid, cursor)
+	}
+	if err != nil {
+		return FeedPage{}, m.err(err)
+	}
+	return FeedPage{
+		Items:      m.cards(p.Items),
+		NextCursor: p.Continuation,
+		HasMore:    p.Continuation != "",
+	}, nil
+}
+
+// library is 媒体库: its shelves, or with a shelf's cursor
 // ("<browseID>|<continuation>") the next page of that shelf.
 func (m *ytMode) library(ctx context.Context, cursor string) (FeedPage, error) {
 	if !m.svc.HasSession() {
 		return FeedPage{}, ErrNeedLogin("登录 YouTube 后查看媒体库")
 	}
 	if bid, cont, ok := strings.Cut(cursor, "|"); ok {
-		p, err := m.svc.LibraryFeed(ctx, bid, cont)
+		bid = yt.NormalizeLibraryBrowseID(bid)
+		var (
+			p   yt.FeedPage
+			err error
+		)
+		if bid == yt.BrowseSubs {
+			p, err = m.svc.Subscriptions(ctx, cont)
+		} else {
+			p, err = m.svc.LibraryFeed(ctx, bid, cont)
+		}
 		if err != nil {
 			return FeedPage{}, m.err(err)
 		}
@@ -176,16 +540,24 @@ func (m *ytMode) library(ctx context.Context, cursor string) (FeedPage, error) {
 	var wg sync.WaitGroup
 	for i, l := range ytLibrary {
 		wg.Add(1)
-		go func() {
+		go func(idx int, item struct{ id, title string }) {
 			defer wg.Done()
-			p, err := m.svc.LibraryFeed(ctx, l.id, "")
-			errs[i] = err
-			sh := Shelf{ID: l.id, Title: l.title, Aspect: Aspect16x9, Items: m.cards(p.Items)}
-			if p.Continuation != "" {
-				sh.HasMore, sh.Cursor = true, l.id+"|"+p.Continuation
+			var (
+				p   yt.FeedPage
+				err error
+			)
+			if item.id == yt.BrowseSubs {
+				p, err = m.svc.Subscriptions(ctx, "")
+			} else {
+				p, err = m.svc.LibraryFeed(ctx, item.id, "")
 			}
-			shelves[i] = sh
-		}()
+			errs[idx] = err
+			sh := Shelf{ID: item.id, Title: item.title, Aspect: Aspect16x9, Items: m.cards(p.Items)}
+			if p.Continuation != "" {
+				sh.HasMore, sh.Cursor = true, item.id+"|"+p.Continuation
+			}
+			shelves[idx] = sh
+		}(i, l)
 	}
 	wg.Wait()
 	out := FeedPage{Items: []MediaCard{}}
@@ -211,12 +583,16 @@ func (m *ytMode) cards(vs []yt.Video) []MediaCard {
 }
 
 func (m *ytMode) card(v yt.Video) MediaCard {
+	extra := map[string]any{}
+	if v.PlaylistID != "" {
+		extra["playlistId"] = v.PlaylistID
+	}
 	c := MediaCard{
 		Source: ModeYouTube, ID: v.ID, Title: v.Title, Author: v.Author, AuthorID: v.ChannelID,
 		Subtitle: joinNonEmpty(" · ", v.ViewText, v.PublishText),
 		Cover:    m.e.ImageURL(ModeYouTube, v.Cover), CoverFormat: "auto", Aspect: Aspect16x9,
 		Badge: v.DurationText, DurationSec: v.DurationSec, IsLive: v.IsLive, IsVertical: v.IsShort,
-		Extra: map[string]any{},
+		Extra: extra,
 	}
 	if v.IsLive {
 		c.Badge = "直播"
@@ -237,11 +613,43 @@ func joinNonEmpty(sep string, parts ...string) string {
 	return strings.Join(out, sep)
 }
 
+func stringExtra(extra map[string]any, key string) string {
+	if extra == nil {
+		return ""
+	}
+	v, _ := extra[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func (m *ytMode) playlistInfo(d yt.VideoDetail) *PlaylistInfo {
+	if d.PlaylistID == "" && len(d.Playlist.Items) == 0 && d.Playlist.Title == "" {
+		return nil
+	}
+	return &PlaylistInfo{
+		ID:    d.PlaylistID,
+		Title: d.Playlist.Title,
+		Items: m.cards(d.Playlist.Items),
+	}
+}
+
 func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
 	defer cancel()
-	chID, _ := q.Extra["channelId"].(string)
-	d, err := m.svc.WatchDetail(ctx, q.ID, chID, true)
+	chID := stringExtra(q.Extra, "channelId")
+	playlistID := stringExtra(q.Extra, "playlistId")
+	var (
+		d   yt.VideoDetail
+		err error
+	)
+	if playlistID != "" {
+		if pd, ok := m.svc.(yt.PlaylistDetailer); ok {
+			d, err = pd.WatchDetailInPlaylist(ctx, q.ID, chID, playlistID)
+		} else {
+			d, err = m.svc.WatchDetail(ctx, q.ID, chID, true)
+		}
+	} else {
+		d, err = m.svc.WatchDetail(ctx, q.ID, chID, true)
+	}
 	if err != nil {
 		return Detail{}, m.err(err)
 	}
@@ -261,6 +669,7 @@ func (m *ytMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) {
 			ID: d.ID, Title: d.Title, DurationSec: d.DurationSec, Extra: map[string]any{},
 		}}}},
 		Related:    m.cards(d.Related),
+		Playlist:   m.playlistInfo(d),
 		CanCollect: signed, CanFollow: signed, Followed: d.Subscribed,
 	}, nil
 }
@@ -275,6 +684,25 @@ func (m *ytMode) noteComments(id, token string) {
 	}
 	m.comments[id] = token
 	m.mu.Unlock()
+}
+
+func (m *ytMode) noteTracking(id string, tr yt.PlaybackTracking) {
+	if id == "" || (tr.WatchtimeURL == "" && tr.PlaybackURL == "") {
+		return
+	}
+	m.mu.Lock()
+	if len(m.tracking) >= ytTrackingCap {
+		clear(m.tracking)
+	}
+	m.tracking[id] = tr
+	m.mu.Unlock()
+}
+
+func (m *ytMode) getTracking(id string) (yt.PlaybackTracking, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr, ok := m.tracking[id]
+	return tr, ok
 }
 
 func (m *ytMode) Comments(ctx context.Context, id, cursor string) (CommentPage, error) {
@@ -392,10 +820,29 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		return PlaySession{}, ErrUnsupported("YouTube 提示：" + ws.PlayabilityErr)
 	}
 	d := ws.Detail
+	playlistID := firstNonEmptyString(req.PlaylistID, stringExtra(req.Extra, "playlistId"))
+	if playlistID != "" && d.PlaylistID == "" {
+		if pd, ok := m.svc.(yt.PlaylistDetailer); ok {
+			pctx, pcancel := context.WithTimeout(ctx, 6*time.Second)
+			if pdet, perr := pd.WatchDetailInPlaylist(pctx, id, d.ChannelID, playlistID); perr == nil {
+				if pdet.PlaylistID != "" || len(pdet.Playlist.Items) > 0 {
+					d.PlaylistID = firstNonEmptyString(pdet.PlaylistID, playlistID)
+					d.Playlist = pdet.Playlist
+				}
+				if len(d.Related) == 0 && len(pdet.Related) > 0 {
+					d.Related = pdet.Related
+				}
+			}
+			pcancel()
+		}
+	}
 	m.noteComments(id, d.CommentsToken)
+	m.noteTracking(id, ws.Tracking)
 	signed := m.svc.HasSession()
+	relatedCards := m.cards(d.Related)
 	s := PlaySession{
-		ID: id, Title: d.Title, Author: d.Author, Cover: m.e.ImageURL(ModeYouTube, d.Cover),
+		ID: id, Title: d.Title, Author: d.Author, AuthorID: d.ChannelID,
+		Cover: m.e.ImageURL(ModeYouTube, d.Cover),
 		IsLive: ws.IsLive, IsVertical: d.IsShort, AspectRatio: 16.0 / 9, DurationSec: d.DurationSec,
 		Subtitle: joinNonEmpty(" · ", d.ViewText, d.PublishText),
 		Actions: PlayActions{
@@ -403,7 +850,14 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 			Followed: d.Subscribed, LikeCount: parseCountText(d.LikesText),
 		},
 		Qualities: []Quality{}, Routes: []RouteRef{}, Episodes: []Episode{}, Subtitles: []Subtitle{},
+		Related:  relatedCards,
+		Playlist: m.playlistInfo(d),
 	}
+	if len(relatedCards) > 0 {
+		next := relatedCards[0]
+		s.NextCard = &next
+	}
+	s.SubtitleTracks = m.subtitleTracks(ws.Subtitles)
 	s.setVolumeGain(ws.Loudness)
 	opts := media.StreamOptions{Headers: m.svc.MediaHeaders(), Client: m.svc.MediaClient(), Loudness: ws.Loudness}
 	if ws.IsLive && ws.HLSManifestURL != "" {
@@ -418,7 +872,8 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		return PlaySession{}, ErrUnsupported("没拿到 YouTube 的播放流（可能是受 DRM 保护或受限的视频）")
 	}
 	wantH, _ := strconv.Atoi(strings.TrimSuffix(strings.ToLower(req.Quality), "p"))
-	vf, af := yt.PickFormats(ws.Formats, wantH, m.preferH264, m.allowAV1 && wantH > 1080)
+	wantAudio := firstNonEmptyString(req.AudioTrack, req.AudioQuality)
+	vf, af := yt.PickFormatsWithAudio(ws.Formats, wantH, wantAudio, m.preferH264, m.allowAV1 && wantH > 1080)
 	if vf == nil {
 		return PlaySession{}, ErrUnsupported("这个视频没有电视能硬解的画质")
 	}
@@ -439,8 +894,108 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	for _, h := range yt.AvailableHeights(ws.Formats, m.allowAV1) {
 		s.Qualities = append(s.Qualities, Quality{ID: strconv.Itoa(h), Label: yt.QualityLabel(h, 0), Active: h == vf.Res()})
 	}
+	m.populateAudioTracks(&s, ws.Formats, af)
 	s.Subtitles = m.subtitles(scope, ws.Subtitles)
 	return s, nil
+}
+
+func (m *ytMode) populateAudioTracks(s *PlaySession, formats []yt.Format, activeAudio *yt.Format) {
+	tracks := yt.AvailableAudioTracks(formats)
+	if len(tracks) == 0 {
+		return
+	}
+	activeID := ""
+	if activeAudio != nil {
+		activeID = activeAudio.AudioTrackID
+	}
+	s.AudioTracks = make([]AudioTrack, 0, len(tracks))
+	s.AudioQualities = make([]Quality, 0, len(tracks))
+	for _, tr := range tracks {
+		active := activeID != "" && tr.ID == activeID
+		at := AudioTrack{
+			ID:           tr.ID,
+			Label:        tr.Name,
+			IsDefault:    tr.IsDefault,
+			IsOriginal:   tr.IsOriginal,
+			IsAutoDubbed: tr.IsAutoDubbed,
+			Active:       active,
+		}
+		s.AudioTracks = append(s.AudioTracks, at)
+		s.AudioQualities = append(s.AudioQualities, Quality{ID: tr.ID, Label: tr.Name, Active: active})
+		if active {
+			cp := at
+			s.AudioTrack = &cp
+		}
+	}
+	if s.AudioTrack == nil && len(s.AudioTracks) > 0 {
+		s.AudioTracks[0].Active = true
+		s.AudioQualities[0].Active = true
+		cp := s.AudioTracks[0]
+		s.AudioTrack = &cp
+	}
+}
+
+func (m *ytMode) subtitleTracks(tracks []yt.SubtitleTrack) []SubtitleTrackInfo {
+	if len(tracks) == 0 {
+		return nil
+	}
+	tlang := yt.SubtitleTargetLang(m.svc.Locale().Code)
+	out := make([]SubtitleTrackInfo, 0, len(tracks))
+	for i, tr := range tracks {
+		if strings.TrimSpace(tr.BaseURL) == "" {
+			continue
+		}
+		id := strings.TrimSpace(tr.ID)
+		if id == "" {
+			id = "yt-" + strconv.Itoa(i)
+		}
+		label := strings.TrimSpace(tr.Name)
+		if label == "" {
+			label = tr.Lang
+		}
+		info := SubtitleTrackInfo{
+			ID:              id,
+			Label:           label,
+			LanguageCode:    tr.Lang,
+			BaseURL:         tr.BaseURL,
+			JSON3URL:        yt.BuildSubtitleURL(tr.BaseURL, "json3", ""),
+			VTTURL:          yt.BuildSubtitleURL(tr.BaseURL, "vtt", ""),
+			TargetLang:      tlang,
+			IsAutoGenerated: tr.Auto,
+			IsTranslatable:  tr.IsTranslatable,
+		}
+		if tr.IsTranslatable && tlang != "" {
+			info.TranslatedJSON3URL = yt.BuildSubtitleURL(tr.BaseURL, "json3", tlang)
+			info.TranslatedVTTURL = yt.BuildSubtitleURL(tr.BaseURL, "vtt", tlang)
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
+// Report syncs TV playback progress back to YouTube's cloud watch history via
+// InnerTube's videostatsWatchtimeUrl / videostatsPlaybackUrl.
+func (m *ytMode) Report(ctx context.Context, p ProgressReport) error {
+	return m.ReportWatchtime(ctx, p.ID, float64(p.PositionSec), float64(p.DurationSec), !p.Finished)
+}
+
+// ReportWatchtime sends a watchtime sync ping for videoID to YouTube.
+func (m *ytMode) ReportWatchtime(ctx context.Context, videoID string, posSec, durSec float64, playing bool) error {
+	if !m.svc.HasSession() {
+		return nil
+	}
+	id := yt.ExtractVideoID(videoID)
+	if id == "" {
+		id = strings.TrimSpace(videoID)
+	}
+	if id == "" {
+		return nil
+	}
+	tr, ok := m.getTracking(id)
+	if !ok {
+		return nil
+	}
+	return m.svc.ReportWatchtime(ctx, tr, id, posSec, durSec, playing)
 }
 
 // sabrSource is ws's SABR stream in the formats picked, signed as prepare
@@ -524,16 +1079,20 @@ func (m *ytMode) subtitles(scope *PlayScope, tracks []yt.SubtitleTrack) []Subtit
 			return cs, err
 		}
 	}
+	targetLang := yt.SubtitleTargetLang(m.svc.Locale().Code)
+	if targetLang == "" {
+		targetLang = "zh-Hant"
+	}
 	best := ytPickTrack(tracks)
 	if tr := tracks[best]; !isChineseLang(tr.Lang) {
 		fetch := cues[best]
-		bi := Subtitle{ID: "zh-bilingual", Label: "中英双语", Lang: "zh-Hans", Format: "vtt", Bilingual: true}
+		bi := Subtitle{ID: "zh-bilingual", Label: "中英双语", Lang: targetLang, Format: "vtt", Bilingual: true}
 		bi.URL = scope.Subtitle("vtt", func(ctx context.Context) (string, error) {
 			cs, err := fetch(ctx)
 			if err != nil {
 				return "", m.err(err)
 			}
-			tcs, err := m.svc.TranslateSubtitles(ctx, cs, "zh-CN")
+			tcs, err := m.svc.TranslateSubtitles(ctx, cs, targetLang)
 			if err != nil || len(tcs) != len(cs) {
 				return ytVTT(cs, nil), nil // the original rather than nothing
 			}
@@ -546,7 +1105,7 @@ func (m *ytMode) subtitles(scope *PlayScope, tracks []yt.SubtitleTrack) []Subtit
 		if label == "" {
 			label = tr.Lang
 		}
-		if tr.Auto && !strings.Contains(label, "自动") {
+		if tr.Auto && !strings.Contains(label, "自动") && !strings.Contains(label, "自動") {
 			label += "（自动生成）"
 		}
 		fetch := cues[i]
@@ -646,8 +1205,40 @@ func (m *ytMode) Interact(ctx context.Context, in Interaction) (PlayActions, err
 	return act, nil
 }
 
-func (m *ytMode) Auth(context.Context) AuthState {
-	return AuthState{SignedIn: m.svc.HasSession(), Account: m.svc.CurrentAccount().Name, CanQR: true}
+func (m *ytMode) Auth(ctx context.Context) AuthState {
+	signed := m.svc.HasSession()
+	acc := m.svc.CurrentAccount()
+	if signed && (acc.Avatar == "" || acc.MembershipTier == "" || acc.Name == "") {
+		actx, cancel := context.WithTimeout(ctx, ytAuthHydrateBudget)
+		if fresh, err := m.svc.Account(actx); err == nil {
+			if fresh.Name != "" {
+				acc.Name = fresh.Name
+			}
+			if fresh.Handle != "" {
+				acc.Handle = fresh.Handle
+			}
+			if fresh.Avatar != "" {
+				acc.Avatar = fresh.Avatar
+			}
+			if fresh.MembershipTier != "" {
+				acc.MembershipTier = fresh.MembershipTier
+			}
+		}
+		cancel()
+	}
+	tier := acc.MembershipTier
+	if signed && tier == "" {
+		tier = yt.MembershipFree
+	}
+	return AuthState{
+		SignedIn:       signed,
+		Account:        acc.Name,
+		CanQR:          true,
+		AccountName:    acc.Name,
+		Handle:         acc.Handle,
+		AvatarURL:      acc.Avatar,
+		MembershipTier: tier,
+	}
 }
 
 func (m *ytMode) QRStart(ctx context.Context) (QRStart, error) {
@@ -697,7 +1288,10 @@ func (m *ytMode) QRPoll(ctx context.Context, sid string) (QRPoll, error) {
 	return QRPoll{Status: QRWaiting, Message: r.Message}, nil
 }
 
-func (m *ytMode) Logout(context.Context) error { return m.svc.Logout() }
+func (m *ytMode) Logout(context.Context) error {
+	m.ClearHomeCache()
+	return m.svc.Logout()
+}
 
 func (m *ytMode) Recent(ctx context.Context) ([]hub.Item, error) {
 	if !m.svc.HasSession() {
@@ -722,7 +1316,9 @@ func (m *ytMode) Recent(ctx context.Context) ([]hub.Item, error) {
 func (m *ytMode) SetProxy(raw string) error { return m.svc.SetProxy(strings.TrimSpace(raw)) }
 
 func (m *ytMode) Trim() {
+	m.ClearHomeCache()
 	m.mu.Lock()
 	clear(m.comments)
+	clear(m.tracking)
 	m.mu.Unlock()
 }

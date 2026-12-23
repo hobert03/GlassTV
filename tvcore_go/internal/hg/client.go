@@ -274,8 +274,20 @@ func isCorruptJSONError(err error) bool {
 	return errors.As(err, &syn) || errors.As(err, &typ) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+var defaultBaseTransport = http.DefaultTransport
+
+func baseHTTPTransport() *http.Transport {
+	if http.DefaultTransport != defaultBaseTransport {
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok && tr != nil {
+			return tr.Clone()
+		}
+	}
+	return netproxy.SharedDirectTransport().Clone()
+}
+
 func newSDKTransport(direct bool) *rawHTTPTransport {
-	tr := newHTTPTransport(direct)
+	tr := baseHTTPTransport()
+	tr.Proxy = hongguoProxy(direct)
 	tr.DisableCompression = true
 	return &rawHTTPTransport{
 		direct: direct,
@@ -299,11 +311,17 @@ func newPlaybackConfigHTTPClient() *http.Client {
 }
 
 func newMediaHTTPClient(direct bool) *http.Client {
-	return &http.Client{Transport: netproxy.NewTransport(hongguoProxy(direct))}
+	if direct && http.DefaultTransport == defaultBaseTransport {
+		return &http.Client{Transport: netproxy.SharedDirectTransport()}
+	}
+	return &http.Client{Transport: newHTTPTransport(direct)}
 }
 
 func newHTTPTransport(direct bool) *http.Transport {
-	tr := cloneDefaultHTTPTransport()
+	if direct && http.DefaultTransport == defaultBaseTransport {
+		return netproxy.SharedDirectTransport()
+	}
+	tr := baseHTTPTransport()
 	tr.Proxy = hongguoProxy(direct)
 	return tr
 }
@@ -328,19 +346,7 @@ func hongguoProxy(direct bool) func(*http.Request) (*url.URL, error) {
 }
 
 func cloneDefaultHTTPTransport() *http.Transport {
-	var tr *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		tr = dt.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	if tr.MaxIdleConns < 32 {
-		tr.MaxIdleConns = 32
-	}
-	if tr.MaxIdleConnsPerHost < 16 {
-		tr.MaxIdleConnsPerHost = 16
-	}
-	return tr
+	return baseHTTPTransport()
 }
 
 // The SDK replaces transport errors with a redacted URL. Keep the cause's

@@ -844,9 +844,14 @@ func (h *hongguoMode) Play(ctx context.Context, scope *PlayScope, req PlayReques
 		}
 	}
 	ep := eps[idx]
-	pb, err := h.svc.ResolvePlayback(ctx, ep.ID)
-	if err != nil {
-		return PlaySession{}, hgError(err)
+	var pb hg.Playback
+	if cached, ok := h.cachedPreResolvedPlayback(s.ID, ep.ID, req.Quality); ok {
+		pb = cached
+	} else {
+		pb, err = h.svc.ResolvePlayback(ctx, ep.ID)
+		if err != nil {
+			return PlaySession{}, hgError(err)
+		}
 	}
 	if codec := hg.UnsupportedCodec(pb); codec != "" {
 		return PlaySession{}, hgError(&hg.UnsupportedCodecError{Codec: codec})
@@ -1566,4 +1571,86 @@ func (c *Core) hgSync(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return map[string]bool{"ok": true}, nil
+}
+
+func (h *hongguoMode) cachedPreResolvedPlayback(seriesID, epID, quality string) (hg.Playback, bool) {
+	if h.e == nil {
+		return hg.Playback{}, false
+	}
+	v, ok := envCores.Load(h.e)
+	if !ok {
+		return hg.Playback{}, false
+	}
+	c := v.(*Core)
+	if c.preResolve == nil {
+		return hg.Playback{}, false
+	}
+	for _, key := range []string{
+		preResolveKey(ModeHongguo, seriesID, epID, quality),
+		preResolveKey(ModeHongguo, seriesID, epID, ""),
+	} {
+		if entry, hit := c.preResolve.Get(key); hit && entry.hgPlayback != nil {
+			return *entry.hgPlayback, true
+		}
+	}
+	return hg.Playback{}, false
+}
+
+// PreResolve resolves only the next Hongguo episode's playback URL (and
+// optional tiny HEAD metadata probe) without allocating a media decoder or
+// buffering media bytes.
+func (h *hongguoMode) PreResolve(ctx context.Context, req PreResolveRequest) (PreResolveEntry, error) {
+	id := strings.TrimSpace(req.ID)
+	epID := strings.TrimSpace(req.EpisodeID)
+	if epID == "" {
+		if id == "" {
+			return PreResolveEntry{}, errBadRequest("缺少短剧 id 或 episodeId")
+		}
+		eps, err := h.listEpisodes(ctx, id)
+		if err != nil {
+			return PreResolveEntry{}, err
+		}
+		if len(eps) == 0 {
+			return PreResolveEntry{}, ErrUpstream(errors.New("没有可预解析的剧集"))
+		}
+		idx := min(max(req.EpisodeIndex, 0), len(eps)-1)
+		epID = eps[idx].ID
+	}
+	pb, err := h.svc.ResolvePlayback(ctx, epID)
+	if err != nil {
+		return PreResolveEntry{}, hgError(err)
+	}
+	if codec := hg.UnsupportedCodec(pb); codec != "" {
+		return PreResolveEntry{}, hgError(&hg.UnsupportedCodecError{Codec: codec})
+	}
+	chosen, cands := hg.SelectStream(pb, req.Quality, hgPreferH264)
+	playURL := ""
+	if len(cands) > 0 {
+		playURL = cands[0]
+	} else if ordered := hg.OrderedStreams(pb, req.Quality, hgPreferH264); len(ordered) > 0 {
+		playURL = firstNonEmptyString(ordered[0].URL, ordered[0].BackupURL)
+		chosen = ordered[0]
+	}
+	if playURL == "" {
+		return PreResolveEntry{}, ErrUpstream(errors.New("没有可用的播放流地址"))
+	}
+	st := "progressive"
+	if chosen.HLS || adaptStreamType(playURL) == "hls" || pb.AudioURL != "" {
+		st = "hls"
+	}
+	pbCopy := pb
+	entry := PreResolveEntry{
+		Source:     ModeHongguo,
+		ID:         id,
+		EpisodeID:  epID,
+		Quality:    adaptFirst(chosen.Definition, chosen.Quality, req.Quality),
+		PlayURL:    playURL,
+		StreamType: st,
+		hgPlayback: &pbCopy,
+	}
+	if req.Probe {
+		ct, cl, status := probeHeadMetadata(ctx, playURL, nil, h.svc.MediaClient())
+		entry.ContentType, entry.ContentLength, entry.StatusCode = ct, cl, status
+	}
+	return entry, nil
 }
