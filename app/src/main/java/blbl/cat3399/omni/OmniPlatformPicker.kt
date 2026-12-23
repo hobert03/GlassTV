@@ -43,9 +43,11 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import blbl.cat3399.R
 import blbl.cat3399.aerial.glass.GlassGlyph
 import blbl.cat3399.aerial.glass.GlassIcon
 import blbl.cat3399.aerial.glass.GlassPalette
@@ -75,6 +77,7 @@ fun OmniPlatformPicker(
     onOpenPlatformLogin: (id: String, label: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val perf = rememberOmniPerformanceProfile()
     val orbRequesters = remember(platforms.size) { List(platforms.size) { FocusRequester() } }
     val actionRequesters = remember(platforms.size) { List(platforms.size) { FocusRequester() } }
     var focusedIndex by remember { mutableIntStateOf(0) }
@@ -98,21 +101,23 @@ fun OmniPlatformPicker(
                 ),
             ),
     ) {
-        // Subtle static warm ambient glow in bottom-right corner (zero blur)
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(
-                            GlassPalette.Accent.copy(alpha = 0.14f),
-                            Color.Transparent,
+        // Subtle static warm ambient glow in bottom-right corner (disabled on low-RAM tier)
+        if (perf.enableAmbientBackdrop) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                GlassPalette.Accent.copy(alpha = 0.14f),
+                                Color.Transparent,
+                            ),
+                            center = androidx.compose.ui.geometry.Offset(1400f, 900f),
+                            radius = 900f,
                         ),
-                        center = androidx.compose.ui.geometry.Offset(1400f, 900f),
-                        radius = 900f,
                     ),
-                ),
-        )
+            )
+        }
 
         Column(
             modifier = Modifier
@@ -137,7 +142,7 @@ fun OmniPlatformPicker(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         BasicText(
-                            text = "GlassTV",
+                            text = stringResource(R.string.app_name),
                             style = GlassType.Title.copy(
                                 color = Color.White,
                                 fontWeight = FontWeight.W700,
@@ -150,7 +155,7 @@ fun OmniPlatformPicker(
                                 .background(Color.White.copy(alpha = 0.45f), CircleShape),
                         )
                         BasicText(
-                            text = "選擇影音平台",
+                            text = stringResource(R.string.platform_picker_title),
                             style = GlassType.Callout.copy(color = Color.White.copy(alpha = 0.72f)),
                         )
                     }
@@ -166,7 +171,7 @@ fun OmniPlatformPicker(
                     val orbInteraction = remember { MutableInteractionSource() }
                     val orbFocused by orbInteraction.collectIsFocusedAsState()
                     val scale by animateFloatAsState(
-                        targetValue = if (orbFocused) 1.22f else 1.0f,
+                        targetValue = if (orbFocused && perf.enableFocusBounce) 1.22f else 1.0f,
                         animationSpec = tween(120, easing = DecelerateEasing),
                         label = "orbScale_$idx",
                     )

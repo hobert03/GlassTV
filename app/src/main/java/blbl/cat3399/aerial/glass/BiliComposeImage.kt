@@ -28,6 +28,8 @@ import blbl.cat3399.core.net.BiliClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.File
+import java.security.MessageDigest
 
 object BiliImageCache {
     private val bitmapCache = object : LruCache<String, Bitmap>(maxCacheBytes()) {
@@ -50,9 +52,14 @@ object BiliImageCache {
         return (maxMem / 12).coerceIn(12 * 1024 * 1024, upper)
     }
 
-    fun clearCache() {
+    fun clearMemoryOnly() {
         bitmapCache.evictAll()
         ambientCache.evictAll()
+    }
+
+    fun clearCache() {
+        clearMemoryOnly()
+        runCatching { ImageCacheCleaner.clearAll(BlblApp.instance) }
     }
 
     fun cacheUsageMb(): Float = (bitmapCache.size() + ambientCache.size()) / (1024f * 1024f)
@@ -77,22 +84,82 @@ object BiliImageCache {
         return if (canResize) "$https$resizeSuffix" else https
     }
 
-    fun peek(key: String): Bitmap? = bitmapCache.get(key)
+    fun peek(key: String, maxDecodePx: Int = 0): Bitmap? = bitmapCache.get(cacheKey(key, maxDecodePx))
 
-    suspend fun loadBitmap(rawUrl: String?, resizeSuffix: String? = "@480w_270h_1c.webp"): Bitmap? {
+    private fun cacheKey(url: String, maxDecodePx: Int): String =
+        if (maxDecodePx > 0) "$url#px=$maxDecodePx" else url
+
+    private fun diskFileFor(url: String): File? = runCatching {
+        val dir = ImageCacheCleaner.cacheDir(BlblApp.instance)
+        if (!dir.exists()) dir.mkdirs()
+        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+        val hex = buildString(digest.size * 2) {
+            for (b in digest) {
+                append(Character.forDigit((b.toInt() shr 4) and 0xF, 16))
+                append(Character.forDigit(b.toInt() and 0xF, 16))
+            }
+        }
+        File(dir, "$hex.img")
+    }.getOrNull()
+
+    private fun readDiskBytes(url: String): ByteArray? = runCatching {
+        val file = diskFileFor(url) ?: return@runCatching null
+        if (!file.isFile || file.length() <= 0L) return@runCatching null
+        file.setLastModified(System.currentTimeMillis())
+        file.readBytes()
+    }.getOrNull()
+
+    private fun writeDiskBytes(url: String, bytes: ByteArray) {
+        if (bytes.isEmpty() || bytes.size > 12 * 1024 * 1024) return
+        runCatching {
+            val target = diskFileFor(url) ?: return
+            val tmp = File(target.parentFile, "tmp_${target.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun decodeDownsampled(bytes: ByteArray, maxDecodePx: Int, preferRgb565: Boolean): Bitmap? {
+        val config = if (preferRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        if (maxDecodePx <= 0) {
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = config }
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        if (maxDim > maxDecodePx) {
+            while ((maxDim / (sample * 2)) >= maxDecodePx) {
+                sample *= 2
+            }
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample.coerceAtLeast(1)
+            inPreferredConfig = config
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
+    suspend fun loadBitmap(
+        rawUrl: String?,
+        resizeSuffix: String? = "@480w_270h_1c.webp",
+        maxDecodePx: Int = 0,
+    ): Bitmap? {
         val url = normalizeUrl(rawUrl, resizeSuffix) ?: return null
-        bitmapCache.get(url)?.let { return it }
+        val memKey = cacheKey(url, maxDecodePx)
+        bitmapCache.get(memKey)?.let { return it }
         return withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = BiliClient.getBytes(url)
+                val diskBytes = readDiskBytes(url)
+                val bytes = diskBytes ?: BiliClient.getBytes(url).also { writeDiskBytes(url, it) }
                 val preferRgb565 = runCatching {
                     DeviceProfileEngine.getSnapshot(BlblApp.instance).recommended.imageCache.preferRgb565
                 }.getOrDefault(true)
-                val opts = BitmapFactory.Options().apply {
-                    inPreferredConfig = if (preferRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
-                }
-                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                if (bmp != null) bitmapCache.put(url, bmp)
+                val bmp = decodeDownsampled(bytes, maxDecodePx = maxDecodePx, preferRgb565 = preferRgb565)
+                if (bmp != null) bitmapCache.put(memKey, bmp)
                 bmp
             }.getOrNull()
         }
@@ -103,7 +170,7 @@ object BiliImageCache {
         ambientCache.get(url)?.let { return it }
         return withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = BiliClient.getBytes(url)
+                val bytes = readDiskBytes(url) ?: BiliClient.getBytes(url).also { writeDiskBytes(url, it) }
                 val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@runCatching null
                 val small = Bitmap.createScaledBitmap(decoded, 40, 22, true)
                 if (small !== decoded) decoded.recycle()
@@ -171,14 +238,15 @@ fun BiliAsyncImage(
     resizeSuffix: String? = "@480w_270h_1c.webp",
     contentScale: ContentScale = ContentScale.Crop,
     placeholderColor: Color = Color(0xFFD2DCEB),
+    maxDecodePx: Int = 0,
 ) {
     val normalized = remember(url, resizeSuffix) { BiliImageCache.normalizeUrl(url, resizeSuffix) }
-    var imageBitmap by remember(normalized) {
-        mutableStateOf<ImageBitmap?>(normalized?.let { BiliImageCache.peek(it)?.asImageBitmap() })
+    var imageBitmap by remember(normalized, maxDecodePx) {
+        mutableStateOf<ImageBitmap?>(normalized?.let { BiliImageCache.peek(it, maxDecodePx)?.asImageBitmap() })
     }
-    LaunchedEffect(normalized) {
+    LaunchedEffect(normalized, maxDecodePx) {
         if (normalized != null && imageBitmap == null) {
-            val loaded = BiliImageCache.loadBitmap(url, resizeSuffix)
+            val loaded = BiliImageCache.loadBitmap(url, resizeSuffix, maxDecodePx = maxDecodePx)
             if (loaded != null) imageBitmap = loaded.asImageBitmap()
         }
     }

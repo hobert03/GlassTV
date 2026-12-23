@@ -101,6 +101,7 @@ internal fun OmniShortGridCard(
     onFocused: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val perf = rememberOmniPerformanceProfile()
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     LaunchedEffect(focused) {
@@ -109,7 +110,7 @@ internal fun OmniShortGridCard(
     Column(
         modifier = modifier
             .graphicsLayer {
-                val s = if (focused) 1.04f else 1f
+                val s = if (focused && perf.enableFocusBounce) 1.04f else 1f
                 scaleX = s
                 scaleY = s
             }
@@ -129,6 +130,7 @@ internal fun OmniShortGridCard(
             BiliAsyncImage(
                 url = item.cover,
                 resizeSuffix = null,
+                maxDecodePx = perf.coverMaxDecodePx,
                 modifier = Modifier.fillMaxSize(),
             )
             Box(

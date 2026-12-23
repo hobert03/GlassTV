@@ -52,6 +52,26 @@ class OmniCoreClient(
         json.optBoolean("ok", false)
     }
 
+    /**
+     * Best-effort hot locale update to Go Core (`POST /api/locale`).
+     * Strictly no-ops when `OMNI_CORE` is not loaded (preserving `BILI_ONLY` isolation)
+     * and silently ignores errors when running against an older `.so` binary.
+     */
+    suspend fun setLocaleSilently(localeTag: String): Boolean = withContext(Dispatchers.IO) {
+        if (!OmniCoreManager.isLoaded()) return@withContext false
+        runCatching {
+            val cfg = OmniCoreManager.ensureStarted(context) ?: return@runCatching false
+            if (cfg.error.isNotBlank() || cfg.apiBaseUrl.isBlank()) return@runCatching false
+            val body = JSONObject().apply { put("locale", localeTag) }
+            val req = Request.Builder()
+                .url("${cfg.apiBaseUrl}/api/locale")
+                .header("Authorization", "Bearer ${cfg.token}")
+                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
+    }
+
     suspend fun getChannels(mode: String): List<OmniChannel> = withContext(Dispatchers.IO) {
         val json = getJson("/api/v1/modes/${encode(mode)}/channels")
         val arr = json.optJSONArray("channels") ?: return@withContext emptyList()

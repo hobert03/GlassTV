@@ -1,5 +1,7 @@
 package blbl.cat3399.aerial.ui
 
+import android.app.Activity
+import androidx.annotation.StringRes
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -34,10 +36,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -53,18 +57,21 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import blbl.cat3399.BlblApp
 import blbl.cat3399.BuildConfig
+import blbl.cat3399.R
 import blbl.cat3399.aerial.audio.AerialDolbyRenderersFactory
 import blbl.cat3399.aerial.audio.DolbyDecoderMode
 import blbl.cat3399.aerial.audio.DolbyVisionPolicy
-import blbl.cat3399.aerial.glass.BiliImageCache
 import blbl.cat3399.aerial.glass.GlassThemeMode
 import blbl.cat3399.aerial.glass.GlassType
 import blbl.cat3399.aerial.glass.GlassVisualStyle
+import blbl.cat3399.aerial.glass.ImageCacheCleaner
 import blbl.cat3399.core.device.DeviceProfileEngine
 import blbl.cat3399.omni.OmniAuthStatus
 import blbl.cat3399.omni.OmniCoreClient
@@ -76,16 +83,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import blbl.cat3399.player.hdr.HdrCompatEngine
 import blbl.cat3399.player.hdr.HdrDeviceProfile
+import blbl.cat3399.ui.foundation.TvFocusBoundary
+import blbl.cat3399.ui.foundation.tvFocusGroup
 import blbl.cat3399.ui.theme.AccentColorStyle
-import blbl.cat3399.ui.theme.BiliGlassBackdropBox
 import blbl.cat3399.ui.theme.BiliGlassThemeStyle
 import blbl.cat3399.ui.theme.LocalBiliGlassVisualConfig
 import blbl.cat3399.ui.theme.RenderEffectTier
 
-private enum class SettingsCategory(val label: String, val summary: String) {
-    APPEARANCE("外觀與主題", "選擇視覺風格與動態背景偏好"),
-    PLAYBACK("播放與解碼", "調整音訊、HDR、畫質編碼與連播行為"),
-    SYSTEM("系統與診斷", "檢視晶片狀態、檢查更新與版本資訊"),
+private enum class SettingsCategory(
+    @StringRes val labelRes: Int,
+    @StringRes val summaryRes: Int,
+) {
+    GENERAL(R.string.settings_cat_general, R.string.settings_cat_general_summary),
+    APPEARANCE(R.string.settings_cat_appearance, R.string.settings_cat_appearance_summary),
+    PLAYBACK(R.string.settings_cat_playback, R.string.settings_cat_playback_summary),
+    SYSTEM(R.string.settings_cat_system, R.string.settings_cat_system_summary),
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -106,13 +118,15 @@ fun MasterDetailSettingsPage(
     checkingUpdate: Boolean,
     updateStatusText: String?,
     onCheckUpdate: () -> Unit,
+    onLanguageChanged: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val visualConfig = LocalBiliGlassVisualConfig.current
     val m3 = visualConfig.m3Tonal
     val isGapps = glassThemeStyle.isGapps
 
-    var selectedCat by remember { mutableStateOf(SettingsCategory.APPEARANCE) }
+    var selectedCat by remember { mutableStateOf(SettingsCategory.GENERAL) }
     val leftFocusRequesters = remember { SettingsCategory.entries.associateWith { FocusRequester() } }
     val rightFirstFocus = remember { FocusRequester() }
 
@@ -123,13 +137,26 @@ fun MasterDetailSettingsPage(
         hdrProfile = HdrCompatEngine.probeOnce(context)
     }
 
+    var currentLanguage by remember { mutableStateOf(AerialPrefs.getAppLanguage(context)) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
+    var imageCacheBytes by remember { mutableLongStateOf(0L) }
+    var cleaningCache by remember { mutableStateOf(false) }
+    var cacheClearedHint by remember { mutableStateOf(false) }
+
+    LaunchedEffect(selectedCat) {
+        if (selectedCat == SettingsCategory.GENERAL) {
+            imageCacheBytes = withContext(Dispatchers.IO) {
+                ImageCacheCleaner.calculateDiskCacheBytes(context)
+            }
+        }
+    }
+
     var dolbyMode by remember { mutableStateOf(AerialPrefs.getDolbyDecoderMode(context)) }
     var dvPolicy by remember { mutableStateOf(AerialPrefs.getDolbyVisionPolicy(context)) }
     var prefQn by remember { mutableIntStateOf(AerialPrefs.preferredQn()) }
     var prefCodec by remember { mutableStateOf(AerialPrefs.getPreferredCodecMode(context)) }
     var autoNext by remember { mutableStateOf(AerialPrefs.isAutoPlayNextEnabled(context)) }
     var singleLoop by remember { mutableStateOf(AerialPrefs.isSingleLoopEnabled(context)) }
-    var cacheMbText by remember { mutableStateOf(String.format(java.util.Locale.US, "%.1f MB", BiliImageCache.cacheUsageMb())) }
 
     val activeLeftFocus = leftFocusRequesters[selectedCat] ?: leftFocusRequesters.values.first()
     val rightScroll = rememberScrollState()
@@ -159,416 +186,647 @@ fun MasterDetailSettingsPage(
         }
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(start = 104.dp, end = 32.dp, top = 24.dp, bottom = 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
-    ) {
-        // Left Rail Navigation Island (260.dp wide)
-        outerContainer(
-            Modifier
-                .width(260.dp)
-                .fillMaxHeight(),
+    Box(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 104.dp, end = 32.dp, top = 24.dp, bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            // Left Rail Navigation Island (260.dp wide)
+            outerContainer(
+                Modifier
+                    .width(260.dp)
+                    .fillMaxHeight(),
             ) {
-                BasicText(
-                    text = "設定",
-                    style = GlassType.LargeTitle.copy(
-                        color = m3.onSurface,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                )
-                BasicText(
-                    text = "BiliGlass",
-                    style = GlassType.Caption.copy(
-                        color = m3.onSurfaceVariant,
-                        fontSize = 13.sp,
-                    ),
-                )
-                Spacer(Modifier.height(10.dp))
-                SettingsCategory.entries.forEach { cat ->
-                    val isSelected = selectedCat == cat
-                    val interaction = remember { MutableInteractionSource() }
-                    val focused by interaction.collectIsFocusedAsState()
-                    val scale by animateFloatAsState(
-                        targetValue = if (focused) 1.02f else 1f,
-                        animationSpec = tween(140),
-                        label = "catScale",
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    BasicText(
+                        text = stringResource(R.string.settings_title),
+                        style = GlassType.LargeTitle.copy(
+                            color = m3.onSurface,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
                     )
-                    LaunchedEffect(focused) {
-                        if (focused && selectedCat != cat) {
-                            selectedCat = cat
-                        }
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp)
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                            }
-                            .heightIn(min = 52.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (isSelected) m3.pillActiveContainer else Color.Transparent)
-                            .then(
-                                if (focused) Modifier.border(2.dp, m3.pillFocusedBorder, RoundedCornerShape(999.dp))
-                                else Modifier,
-                            )
-                            .focusRequester(leftFocusRequesters[cat]!!)
-                            .focusProperties {
-                                right = rightFirstFocus
-                            }
-                            .focusable(interactionSource = interaction)
-                            .onPreviewKeyEvent { ev ->
-                                if (ev.type == KeyEventType.KeyDown &&
-                                    (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
-                                ) {
-                                    selectedCat = cat
-                                    runCatching { rightFirstFocus.requestFocus() }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            .clickable(interactionSource = interaction, indication = null) {
+                    BasicText(
+                        text = stringResource(R.string.app_name),
+                        style = GlassType.Caption.copy(
+                            color = m3.onSurfaceVariant,
+                            fontSize = 13.sp,
+                        ),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    SettingsCategory.entries.forEach { cat ->
+                        val isSelected = selectedCat == cat
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        val scale by animateFloatAsState(
+                            targetValue = if (focused) 1.02f else 1f,
+                            animationSpec = tween(140),
+                            label = "catScale",
+                        )
+                        LaunchedEffect(focused) {
+                            if (focused && selectedCat != cat) {
                                 selectedCat = cat
                             }
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        BasicText(
-                            text = cat.label,
-                            style = GlassType.Body.copy(
-                                color = if (isSelected) m3.pillActiveContent else m3.onSurface,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                }
+                                .heightIn(min = 52.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (isSelected) m3.pillActiveContainer else Color.Transparent)
+                                .then(
+                                    if (focused) Modifier.border(2.dp, m3.pillFocusedBorder, RoundedCornerShape(999.dp))
+                                    else Modifier,
+                                )
+                                .focusRequester(leftFocusRequesters[cat]!!)
+                                .focusProperties {
+                                    right = rightFirstFocus
+                                }
+                                .focusable(interactionSource = interaction)
+                                .onPreviewKeyEvent { ev ->
+                                    if (ev.type == KeyEventType.KeyDown &&
+                                        (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
+                                    ) {
+                                        selectedCat = cat
+                                        runCatching { rightFirstFocus.requestFocus() }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    selectedCat = cat
+                                }
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            BasicText(
+                                text = stringResource(cat.labelRes),
+                                style = GlassType.Body.copy(
+                                    color = if (isSelected) m3.pillActiveContent else m3.onSurface,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Right Detail Panel (weight(1f), maxWidth 860.dp)
+            outerContainer(
+                Modifier
+                    .weight(1f)
+                    .widthIn(max = 860.dp)
+                    .fillMaxHeight(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rightScroll)
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    BasicText(
+                        text = stringResource(selectedCat.labelRes),
+                        style = GlassType.Title.copy(
+                            color = m3.onSurface,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                    BasicText(
+                        text = stringResource(selectedCat.summaryRes),
+                        style = GlassType.Caption.copy(color = m3.onSurfaceVariant),
+                    )
+                    Spacer(Modifier.height(4.dp))
+
+                    when (selectedCat) {
+                        SettingsCategory.GENERAL -> {
+                            SettingsInnerCard(
+                                title = stringResource(R.string.settings_language_title),
+                                subtitle = stringResource(R.string.settings_language_subtitle),
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    SettingsRadioPill(
+                                        text = LocaleHelper.displayLabel(currentLanguage),
+                                        selected = true,
+                                        modifier = Modifier
+                                            .focusRequester(rightFirstFocus)
+                                            .focusProperties { left = activeLeftFocus },
+                                        onClick = { showLanguageDialog = true },
+                                    )
+                                }
+                            }
+
+                            val cacheUsageText = ImageCacheCleaner.formatUsage(imageCacheBytes)
+                            SettingsInnerCard(
+                                title = "${stringResource(R.string.settings_image_cache_title)}  ($cacheUsageText)",
+                                subtitle = if (cacheClearedHint) {
+                                    stringResource(R.string.settings_image_cache_cleared)
+                                } else {
+                                    stringResource(R.string.settings_image_cache_subtitle)
+                                },
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    SettingsRadioPill(
+                                        text = if (cleaningCache) {
+                                            "…"
+                                        } else {
+                                            "${stringResource(R.string.settings_image_cache_clear_btn)} ($cacheUsageText)"
+                                        },
+                                        selected = false,
+                                        modifier = Modifier.focusProperties { left = activeLeftFocus },
+                                        onClick = {
+                                            if (cleaningCache) return@SettingsRadioPill
+                                            cleaningCache = true
+                                            cacheClearedHint = false
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) {
+                                                    ImageCacheCleaner.clearAll(context)
+                                                }
+                                                imageCacheBytes = withContext(Dispatchers.IO) {
+                                                    ImageCacheCleaner.calculateDiskCacheBytes(context)
+                                                }
+                                                cleaningCache = false
+                                                cacheClearedHint = true
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        SettingsCategory.APPEARANCE -> {
+                            SettingsInnerCard(title = "外觀主題", subtitle = glassThemeStyle.descHk, isGapps = isGapps) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    BiliGlassThemeStyle.entries.forEachIndexed { idx, st ->
+                                        SettingsRadioPill(
+                                            text = st.labelHk,
+                                            selected = glassThemeStyle == st,
+                                            modifier = Modifier
+                                                .then(if (idx == 0) Modifier.focusRequester(rightFirstFocus) else Modifier)
+                                                .then(if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier),
+                                            onClick = {
+                                                AerialPrefs.setBiliGlassThemeStyle(context, st)
+                                                onGlassThemeStyleChanged(st)
+                                                onThemeModeChanged(AerialPrefs.getThemeMode(context))
+                                                onVisualStyleChanged(AerialPrefs.getVisualStyle(context))
+                                                onAmbientChanged(AerialPrefs.isAmbientBackdropEnabled(context))
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            SettingsInnerCard(
+                                title = "色彩風格",
+                                subtitle = "套用至選中膠囊、開關軌道與焦點外框（即時生效）",
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    AccentColorStyle.entries.forEachIndexed { idx, acc ->
+                                        val dotColor = if (m3.isDark) acc.swatchDark else acc.swatchLight
+                                        SettingsRadioPill(
+                                            text = acc.labelHk,
+                                            selected = accentColorStyle == acc,
+                                            leadingDotColor = dotColor,
+                                            modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
+                                            onClick = {
+                                                AerialPrefs.setAccentColorStyle(context, acc)
+                                                onAccentColorStyleChanged(acc)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            val ambientSubtitle = if (isGapps) {
+                                "類 GApps 主題採用純實底分層，已停用動態背景"
+                            } else {
+                                "依據當前焦點海報動態暈染背景色彩（僅 Liquid Glass 模式支援）"
+                            }
+                            SettingsSwitchCard(
+                                title = "動態背景",
+                                subtitle = ambientSubtitle,
+                                checked = ambientEnabled && !isGapps,
+                                enabled = !isGapps,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    if (!isGapps) {
+                                        val next = !ambientEnabled
+                                        AerialPrefs.setAmbientBackdropEnabled(context, next)
+                                        onAmbientChanged(next)
+                                    }
+                                },
+                            )
+                        }
+
+                        SettingsCategory.PLAYBACK -> {
+                            SettingsSubHeader("音訊與 HDR 解碼")
+                            SettingsInnerCard(title = "杜比全景聲解碼引擎", subtitle = dolbyMode.descHk, isGapps = isGapps) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    DolbyDecoderMode.entries.forEachIndexed { idx, mode ->
+                                        SettingsRadioPill(
+                                            text = mode.labelHk,
+                                            selected = dolbyMode == mode,
+                                            modifier = Modifier
+                                                .then(if (idx == 0) Modifier.focusRequester(rightFirstFocus) else Modifier)
+                                                .then(if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier),
+                                            onClick = {
+                                                dolbyMode = mode
+                                                AerialPrefs.setDolbyDecoderMode(context, mode)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            SettingsInnerCard(
+                                title = "杜比視界策略",
+                                subtitle = "AUTO 自動偵測硬解能力；不支援時自動降級為 HEVC Main10 / SDR",
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    DolbyVisionPolicy.entries.forEachIndexed { idx, pol ->
+                                        SettingsRadioPill(
+                                            text = pol.labelHk,
+                                            selected = dvPolicy == pol,
+                                            modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
+                                            onClick = {
+                                                dvPolicy = pol
+                                                AerialPrefs.setDolbyVisionPolicy(context, pol)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            SettingsInnerCard(title = "默認畫質與編碼偏好", subtitle = "配合晶片硬解上限自動選取最流暢串流", isGapps = isGapps) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        listOf(126 to "杜比視界", 125 to "HDR", 120 to "4K", 116 to "1080P60", 80 to "1080P", 64 to "720P").forEachIndexed { idx, (qn, lbl) ->
+                                            SettingsRadioPill(
+                                                text = lbl,
+                                                selected = prefQn == qn,
+                                                modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
+                                                onClick = {
+                                                    prefQn = qn
+                                                    AerialPrefs.setPreferredQn(qn)
+                                                },
+                                            )
+                                        }
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        listOf("AUTO" to "自動智能", "HEVC" to "HEVC", "AV1" to "AV1", "AVC" to "AVC 相容").forEachIndexed { idx, (code, lbl) ->
+                                            SettingsRadioPill(
+                                                text = lbl,
+                                                selected = prefCodec == code,
+                                                modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
+                                                onClick = {
+                                                    prefCodec = code
+                                                    AerialPrefs.setPreferredCodecMode(context, code)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            SettingsSubHeader("播放行為")
+                            SettingsSwitchCard(
+                                title = "單片循環播放",
+                                subtitle = if (singleLoop) "已開啟 REPEAT_MODE_ONE（已自動關閉連播下一部）" else "播完自動重複播放當前影片",
+                                checked = singleLoop,
+                                enabled = true,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    val next = !singleLoop
+                                    singleLoop = next
+                                    AerialPrefs.setSingleLoopEnabled(context, next)
+                                    if (next && autoNext) {
+                                        autoNext = false
+                                        AerialPrefs.setAutoPlayNextEnabled(context, false)
+                                    }
+                                },
+                            )
+                            SettingsSwitchCard(
+                                title = "自動連播下一個影片",
+                                subtitle = if (singleLoop) "單片循環開啟期間暫時停用自動連播" else "播完後自動切換下一 P、合集下一集或相關推薦",
+                                checked = autoNext && !singleLoop,
+                                enabled = !singleLoop,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    if (!singleLoop) {
+                                        val next = !autoNext
+                                        autoNext = next
+                                        AerialPrefs.setAutoPlayNextEnabled(context, next)
+                                    }
+                                },
+                            )
+                        }
+
+                        SettingsCategory.SYSTEM -> {
+                            val hdrLabel = when (hdrProfile.capabilityTier) {
+                                DisplayHdrCapabilityTier.DUAL_DOLBY_VISION -> "雙杜比就緒 (DV)"
+                                DisplayHdrCapabilityTier.HDR10_ONLY -> "HDR10 / HLG"
+                                DisplayHdrCapabilityTier.SDR_ONLY -> "SDR 直出"
+                            }
+                            val pipeLabel = "${visualConfig.effectiveTier.name} · API ${android.os.Build.VERSION.SDK_INT}"
+                            val backdropLabel = if (visualConfig.effectiveTier == RenderEffectTier.REALTIME_GLASS && android.os.Build.VERSION.SDK_INT >= 33) "ON" else "OFF"
+
+                            // Read-only Diagnostic Card
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(m3.surfaceHigh)
+                                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    DiagRow("裝置檔位", "${deviceSnap.tier.labelHk} (${deviceSnap.totalRamMb} MB)", m3.onSurfaceVariant, m3.onSurface)
+                                    DiagRow("晶片型號", "${deviceSnap.manufacturer} ${deviceSnap.model} · ${deviceSnap.socModel}", m3.onSurfaceVariant, m3.onSurface)
+                                    DiagRow("HDR 顯示", hdrLabel, m3.onSurfaceVariant, m3.onSurface)
+                                    DiagRow("視覺管線", "$pipeLabel · Backdrop=$backdropLabel", m3.onSurfaceVariant, m3.onSurface)
+                                    DiagRow("杜比音訊", if (caps.canDecodeDolbyAtmos) "已就緒（FFmpeg / 系統）" else "標準 PCM", m3.onSurfaceVariant, m3.onSurface)
+                                }
+                            }
+
+                            SettingsInnerCard(
+                                title = stringResource(R.string.settings_check_update_title),
+                                subtitle = updateStatusText ?: stringResource(R.string.settings_check_update_subtitle),
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    SettingsRadioPill(
+                                        text = if (checkingUpdate) {
+                                            stringResource(R.string.settings_checking_update_btn)
+                                        } else {
+                                            stringResource(R.string.settings_check_update_btn)
+                                        },
+                                        selected = false,
+                                        modifier = Modifier
+                                            .focusRequester(rightFirstFocus)
+                                            .focusProperties { left = activeLeftFocus },
+                                        onClick = { if (!checkingUpdate) onCheckUpdate() },
+                                    )
+                                }
+                            }
+
+                            SettingsInnerCard(
+                                title = stringResource(R.string.settings_account_title),
+                                subtitle = stringResource(R.string.settings_account_subtitle),
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    SettingsRadioPill(
+                                        text = stringResource(R.string.settings_account_login),
+                                        selected = false,
+                                        modifier = Modifier.focusProperties { left = activeLeftFocus },
+                                        onClick = onOpenLogin,
+                                    )
+                                    SettingsRadioPill(
+                                        text = stringResource(R.string.settings_account_logout),
+                                        selected = false,
+                                        onClick = onLogout,
+                                    )
+                                }
+                            }
+
+                            // Strictly hidden in BILI_ONLY mode (zero OmniCoreManager calls)
+                            if (isOmniCore) {
+                                OmniAccountsSettingsSection(
+                                    isGapps = isGapps,
+                                    onAuthChanged = onOmniAuthChanged,
+                                )
+                            }
+
+                            SettingsInnerCard(
+                                title = stringResource(R.string.settings_about_title),
+                                subtitle = "GlassTV v${BuildConfig.VERSION_NAME} · GPL-3.0 · github.com/hobert03/GlassTV",
+                                isGapps = isGapps,
+                            ) {}
+                        }
                     }
                 }
             }
         }
 
-        // Right Detail Panel (weight(1f), maxWidth 860.dp)
-        outerContainer(
-            Modifier
-                .weight(1f)
-                .widthIn(max = 860.dp)
-                .fillMaxHeight(),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rightScroll)
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                BasicText(
-                    text = selectedCat.label,
-                    style = GlassType.Title.copy(
-                        color = m3.onSurface,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                )
-                BasicText(
-                    text = selectedCat.summary,
-                    style = GlassType.Caption.copy(color = m3.onSurfaceVariant),
-                )
-                Spacer(Modifier.height(4.dp))
-
-                when (selectedCat) {
-                    SettingsCategory.APPEARANCE -> {
-                        SettingsInnerCard(title = "外觀主題", subtitle = glassThemeStyle.descHk, isGapps = isGapps) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                BiliGlassThemeStyle.entries.forEachIndexed { idx, st ->
-                                    SettingsRadioPill(
-                                        text = st.labelHk,
-                                        selected = glassThemeStyle == st,
-                                        modifier = Modifier
-                                            .then(if (idx == 0) Modifier.focusRequester(rightFirstFocus) else Modifier)
-                                            .then(if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier),
-                                        onClick = {
-                                            AerialPrefs.setBiliGlassThemeStyle(context, st)
-                                            onGlassThemeStyleChanged(st)
-                                            onThemeModeChanged(AerialPrefs.getThemeMode(context))
-                                            onVisualStyleChanged(AerialPrefs.getVisualStyle(context))
-                                            onAmbientChanged(AerialPrefs.isAmbientBackdropEnabled(context))
-                                        },
-                                    )
-                                }
+        if (showLanguageDialog) {
+            LanguagePickerDialog(
+                currentTag = currentLanguage,
+                onDismiss = { showLanguageDialog = false },
+                onSelect = { option ->
+                    showLanguageDialog = false
+                    if (option.tag != currentLanguage) {
+                        currentLanguage = option.tag
+                        AerialPrefs.setAppLanguage(context, option.tag)
+                        if (isOmniCore && OmniCoreManager.isLoaded()) {
+                            val appCtx = context.applicationContext
+                            BlblApp.launchIo {
+                                OmniCoreClient(appCtx).setLocaleSilently(option.tag)
                             }
                         }
-
-                        SettingsInnerCard(
-                            title = "色彩風格",
-                            subtitle = "套用至選中膠囊、開關軌道與焦點外框（即時生效）",
-                            isGapps = isGapps,
-                        ) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                AccentColorStyle.entries.forEachIndexed { idx, acc ->
-                                    val dotColor = if (m3.isDark) acc.swatchDark else acc.swatchLight
-                                    SettingsRadioPill(
-                                        text = acc.labelHk,
-                                        selected = accentColorStyle == acc,
-                                        leadingDotColor = dotColor,
-                                        modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
-                                        onClick = {
-                                            AerialPrefs.setAccentColorStyle(context, acc)
-                                            onAccentColorStyleChanged(acc)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        val ambientSubtitle = if (isGapps) {
-                            "類 GApps 主題採用純實底分層，已停用動態背景"
+                        if (onLanguageChanged != null) {
+                            onLanguageChanged()
                         } else {
-                            "依據當前焦點海報動態暈染背景色彩（僅 Liquid Glass 模式支援）"
+                            (context as? Activity)?.recreate()
                         }
-                        SettingsSwitchCard(
-                            title = "動態背景",
-                            subtitle = ambientSubtitle,
-                            checked = ambientEnabled && !isGapps,
-                            enabled = !isGapps,
-                            isGapps = isGapps,
-                            leftFocus = activeLeftFocus,
-                            onToggle = {
-                                if (!isGapps) {
-                                    val next = !ambientEnabled
-                                    AerialPrefs.setAmbientBackdropEnabled(context, next)
-                                    onAmbientChanged(next)
-                                }
-                            },
-                        )
                     }
+                },
+            )
+        }
+    }
+}
 
-                    SettingsCategory.PLAYBACK -> {
-                        SettingsSubHeader("音訊與 HDR 解碼")
-                        SettingsInnerCard(title = "杜比全景聲解碼引擎", subtitle = dolbyMode.descHk, isGapps = isGapps) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                DolbyDecoderMode.entries.forEachIndexed { idx, mode ->
-                                    SettingsRadioPill(
-                                        text = mode.labelHk,
-                                        selected = dolbyMode == mode,
-                                        modifier = Modifier
-                                            .then(if (idx == 0) Modifier.focusRequester(rightFirstFocus) else Modifier)
-                                            .then(if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier),
-                                        onClick = {
-                                            dolbyMode = mode
-                                            AerialPrefs.setDolbyDecoderMode(context, mode)
-                                        },
-                                    )
-                                }
-                            }
-                        }
+/**
+ * D-Pad-friendly, zero-GPU-blur Liquid Glass radio dialog for switching app language.
+ * Uses a clean translucent tinted glass card with subtle rim border (no RenderEffect / Modifier.blur).
+ */
+@Composable
+private fun LanguagePickerDialog(
+    currentTag: String,
+    onDismiss: () -> Unit,
+    onSelect: (LocaleHelper.LanguageOption) -> Unit,
+) {
+    val m3 = LocalBiliGlassVisualConfig.current.m3Tonal
+    val cardFill = if (m3.isDark) Color(0xEC161B26) else Color(0xF5F6F9FE)
+    val rimColor = if (m3.isDark) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.90f)
+    val firstFocus = remember { FocusRequester() }
 
-                        SettingsInnerCard(
-                            title = "杜比視界策略",
-                            subtitle = "AUTO 自動偵測硬解能力；不支援時自動降級為 HEVC Main10 / SDR",
-                            isGapps = isGapps,
-                        ) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                DolbyVisionPolicy.entries.forEachIndexed { idx, pol ->
-                                    SettingsRadioPill(
-                                        text = pol.labelHk,
-                                        selected = dvPolicy == pol,
-                                        modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
-                                        onClick = {
-                                            dvPolicy = pol
-                                            AerialPrefs.setDolbyVisionPolicy(context, pol)
-                                        },
-                                    )
-                                }
-                            }
-                        }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        withFrameNanos { }
+        runCatching { firstFocus.requestFocus() }
+    }
 
-                        SettingsInnerCard(title = "默認畫質與編碼偏好", subtitle = "配合晶片硬解上限自動選取最流暢串流", isGapps = isGapps) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    listOf(126 to "杜比視界", 125 to "HDR", 120 to "4K", 116 to "1080P60", 80 to "1080P", 64 to "720P").forEachIndexed { idx, (qn, lbl) ->
-                                        SettingsRadioPill(
-                                            text = lbl,
-                                            selected = prefQn == qn,
-                                            modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
-                                            onClick = {
-                                                prefQn = qn
-                                                AerialPrefs.setPreferredQn(qn)
-                                            },
-                                        )
-                                    }
-                                }
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    listOf("AUTO" to "自動智能", "HEVC" to "HEVC", "AV1" to "AV1", "AVC" to "AVC 相容").forEachIndexed { idx, (code, lbl) ->
-                                        SettingsRadioPill(
-                                            text = lbl,
-                                            selected = prefCodec == code,
-                                            modifier = if (idx == 0) Modifier.focusProperties { left = activeLeftFocus } else Modifier,
-                                            onClick = {
-                                                prefCodec = code
-                                                AerialPrefs.setPreferredCodecMode(context, code)
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        SettingsSubHeader("播放行為")
-                        SettingsSwitchCard(
-                            title = "單片循環播放",
-                            subtitle = if (singleLoop) "已開啟 REPEAT_MODE_ONE（已自動關閉連播下一部）" else "播完自動重複播放當前影片",
-                            checked = singleLoop,
-                            enabled = true,
-                            isGapps = isGapps,
-                            leftFocus = activeLeftFocus,
-                            onToggle = {
-                                val next = !singleLoop
-                                singleLoop = next
-                                AerialPrefs.setSingleLoopEnabled(context, next)
-                                if (next && autoNext) {
-                                    autoNext = false
-                                    AerialPrefs.setAutoPlayNextEnabled(context, false)
-                                }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xA6000000))
+            .onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown &&
+                    (ev.key == Key.Back || ev.key == Key.Escape)
+                ) {
+                    onDismiss()
+                    true
+                } else {
+                    false
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 380.dp, max = 460.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(cardFill)
+                .border(1.dp, rimColor, RoundedCornerShape(24.dp))
+                .tvFocusGroup(TvFocusBoundary.All)
+                .padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BasicText(
+                text = stringResource(R.string.settings_language_dialog_title),
+                style = GlassType.Title.copy(color = m3.onSurface, fontWeight = FontWeight.SemiBold),
+            )
+            BasicText(
+                text = stringResource(R.string.settings_language_dialog_hint),
+                style = GlassType.Caption.copy(color = m3.onSurfaceVariant),
+            )
+            Spacer(Modifier.height(2.dp))
+            LocaleHelper.supportedOptions.forEachIndexed { idx, opt ->
+                val isSelected = opt.tag == currentTag
+                val interaction = remember { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            when {
+                                isSelected -> m3.pillActiveContainer
+                                focused -> m3.surfaceHigh
+                                else -> m3.surfaceContainer.copy(alpha = 0.65f)
                             },
                         )
-                        SettingsSwitchCard(
-                            title = "自動連播下一個影片",
-                            subtitle = if (singleLoop) "單片循環開啟期間暫時停用自動連播" else "播完後自動切換下一 P、合集下一集或相關推薦",
-                            checked = autoNext && !singleLoop,
-                            enabled = !singleLoop,
-                            isGapps = isGapps,
-                            leftFocus = activeLeftFocus,
-                            onToggle = {
-                                if (!singleLoop) {
-                                    val next = !autoNext
-                                    autoNext = next
-                                    AerialPrefs.setAutoPlayNextEnabled(context, next)
-                                }
+                        .then(
+                            if (focused) Modifier.border(2.dp, m3.pillFocusedBorder, RoundedCornerShape(14.dp))
+                            else Modifier.border(1.dp, m3.outlineSubtle.copy(alpha = 0.35f), RoundedCornerShape(14.dp)),
+                        )
+                        .then(
+                            if ((isSelected && currentTag.isNotBlank()) || (idx == 0 && LocaleHelper.supportedOptions.none { it.tag == currentTag })) {
+                                Modifier.focusRequester(firstFocus)
+                            } else {
+                                Modifier
                             },
                         )
-                    }
-
-                    SettingsCategory.SYSTEM -> {
-                        val hdrLabel = when (hdrProfile.capabilityTier) {
-                            DisplayHdrCapabilityTier.DUAL_DOLBY_VISION -> "雙杜比就緒 (DV)"
-                            DisplayHdrCapabilityTier.HDR10_ONLY -> "HDR10 / HLG"
-                            DisplayHdrCapabilityTier.SDR_ONLY -> "SDR 直出"
-                        }
-                        val pipeLabel = "${visualConfig.effectiveTier.name} · API ${android.os.Build.VERSION.SDK_INT}"
-                        val backdropLabel = if (visualConfig.effectiveTier == RenderEffectTier.REALTIME_GLASS && android.os.Build.VERSION.SDK_INT >= 33) "ON" else "OFF"
-
-                        // Read-only Diagnostic Card
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(m3.surfaceHigh)
-                                .padding(horizontal = 20.dp, vertical = 14.dp),
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                DiagRow("裝置檔位", "${deviceSnap.tier.labelHk} (${deviceSnap.totalRamMb} MB)", m3.onSurfaceVariant, m3.onSurface)
-                                DiagRow("晶片型號", "${deviceSnap.manufacturer} ${deviceSnap.model} · ${deviceSnap.socModel}", m3.onSurfaceVariant, m3.onSurface)
-                                DiagRow("HDR 顯示", hdrLabel, m3.onSurfaceVariant, m3.onSurface)
-                                DiagRow("視覺管線", "$pipeLabel · Backdrop=$backdropLabel", m3.onSurfaceVariant, m3.onSurface)
-                                DiagRow("杜比音訊", if (caps.canDecodeDolbyAtmos) "已就緒（FFmpeg / 系統）" else "標準 PCM", m3.onSurfaceVariant, m3.onSurface)
-                            }
-                        }
-
-                        SettingsInnerCard(
-                            title = "檢查更新",
-                            subtitle = updateStatusText ?: "前往 GitHub Releases 檢視最新版本",
-                            isGapps = isGapps,
-                        ) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .focusable(interactionSource = interaction)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown &&
+                                (ev.key == Key.DirectionCenter || ev.key == Key.Enter || ev.key == Key.NumPadEnter)
                             ) {
-                                SettingsRadioPill(
-                                    text = if (checkingUpdate) "檢查中..." else "檢查更新",
-                                    selected = false,
-                                    modifier = Modifier
-                                        .focusRequester(rightFirstFocus)
-                                        .focusProperties { left = activeLeftFocus },
-                                    onClick = { if (!checkingUpdate) onCheckUpdate() },
-                                )
-                                SettingsRadioPill(
-                                    text = "清除圖片快取 ($cacheMbText)",
-                                    selected = false,
-                                    onClick = {
-                                        BiliImageCache.clearCache()
-                                        cacheMbText = "0.0 MB"
-                                    },
-                                )
+                                onSelect(opt)
+                                true
+                            } else {
+                                false
                             }
                         }
-
-                        SettingsInnerCard(
-                            title = "帳號管理",
-                            subtitle = "掃碼登入以解鎖高碼率、歷史記錄與收藏夾",
-                            isGapps = isGapps,
-                        ) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                SettingsRadioPill(
-                                    text = "掃碼登入 / 切換帳號",
-                                    selected = false,
-                                    modifier = Modifier.focusProperties { left = activeLeftFocus },
-                                    onClick = onOpenLogin,
-                                )
-                                SettingsRadioPill(
-                                    text = "清除登入 Cookie",
-                                    selected = false,
-                                    onClick = onLogout,
-                                )
-                            }
+                        .clickable(interactionSource = interaction, indication = null) {
+                            onSelect(opt)
                         }
-
-                        // Strictly hidden in BILI_ONLY mode (zero OmniCoreManager calls)
-                        if (isOmniCore) {
-                            OmniAccountsSettingsSection(
-                                isGapps = isGapps,
-                                onAuthChanged = onOmniAuthChanged,
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    BasicText(
+                        text = opt.nativeLabel,
+                        style = GlassType.Body.copy(
+                            color = if (isSelected) m3.pillActiveContent else m3.onSurface,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .border(
+                                width = 2.dp,
+                                color = if (isSelected) m3.pillFocusedBorder else m3.onSurfaceVariant,
+                                shape = CircleShape,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (isSelected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .clip(CircleShape)
+                                    .background(m3.pillFocusedBorder),
                             )
                         }
-
-                        SettingsInnerCard(
-                            title = "關於版本",
-                            subtitle = "BiliGlass v${BuildConfig.VERSION_NAME} · GPL-3.0 · github.com/hobert03/BiliGlass",
-                            isGapps = isGapps,
-                        ) {}
                     }
                 }
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                SettingsRadioPill(
+                    text = stringResource(R.string.settings_language_cancel),
+                    selected = false,
+                    onClick = onDismiss,
+                )
             }
         }
     }

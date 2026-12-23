@@ -199,6 +199,7 @@ fun OmniTvFocusCapsule(
 fun HongguoHeroBanner(
     item: OmniMediaItem?,
     modifier: Modifier = Modifier,
+    perfProfile: OmniPerformanceProfile = rememberOmniPerformanceProfile(),
 ) {
     Box(
         modifier = modifier
@@ -207,13 +208,15 @@ fun HongguoHeroBanner(
             .clip(RoundedCornerShape(18.dp))
             .background(Color(0xFF111114)),
     ) {
-        OmniStaticAmbientBackdrop(
-            coverUrl = item?.cover,
-            intensity = 0.85f,
-            targetW = 40,
-            targetH = 54,
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (perfProfile.enableAmbientBackdrop) {
+            OmniStaticAmbientBackdrop(
+                coverUrl = item?.cover,
+                intensity = 0.85f,
+                targetW = 40,
+                targetH = 54,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         // Left-to-right 4-stop darkening gradient: 0xF0 -> 0xD9 -> 0x8C -> 0x40
         Box(
             modifier = Modifier
@@ -299,6 +302,7 @@ fun HongguoHeroBanner(
                     BiliAsyncImage(
                         url = item.cover,
                         resizeSuffix = null,
+                        maxDecodePx = perfProfile.coverMaxDecodePx,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -323,21 +327,23 @@ fun HongguoNfCard(
     focusModifier: Modifier = Modifier,
     rank: Int? = null,
     liteMode: Boolean = false,
+    perfProfile: OmniPerformanceProfile = rememberOmniPerformanceProfile(),
 ) {
+    val effectiveLite = liteMode || perfProfile.isLowPowerTier
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val cardWidth by animateDpAsState(
-        targetValue = if (focused && !liteMode) 290.dp else 112.dp,
+        targetValue = if (focused && !effectiveLite) 290.dp else 112.dp,
         animationSpec = tween(120, easing = DecelerateEasing),
         label = "nfCardWidth",
     )
     val liteScale by animateFloatAsState(
-        targetValue = if (focused && liteMode) 1.04f else 1.0f,
+        targetValue = if (focused && effectiveLite && perfProfile.enableFocusBounce) 1.04f else 1.0f,
         animationSpec = tween(100, easing = DecelerateEasing),
         label = "nfLiteScale",
     )
     val infoAlpha by animateFloatAsState(
-        targetValue = if (focused && !liteMode) 1f else 0f,
+        targetValue = if (focused && !effectiveLite) 1f else 0f,
         animationSpec = tween(110, easing = DecelerateEasing),
         label = "nfInfoAlpha",
     )
@@ -392,13 +398,15 @@ fun HongguoNfCard(
                         .align(Alignment.CenterStart)
                         .alpha(infoAlpha),
                 ) {
-                    OmniStaticAmbientBackdrop(
-                        coverUrl = item.cover,
-                        intensity = 0.50f,
-                        targetW = 24,
-                        targetH = 32,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    if (perfProfile.enableAmbientBackdrop) {
+                        OmniStaticAmbientBackdrop(
+                            coverUrl = item.cover,
+                            intensity = 0.50f,
+                            targetW = 24,
+                            targetH = 32,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -449,6 +457,7 @@ fun HongguoNfCard(
                 BiliAsyncImage(
                     url = item.cover,
                     resizeSuffix = "@240w_320h_1c.webp",
+                    maxDecodePx = perfProfile.coverMaxDecodePx,
                     modifier = Modifier.fillMaxSize(),
                 )
                 val hasProgress = item.durationSec > 0 && item.progressSec > 0
@@ -543,11 +552,12 @@ fun HongguoPosterCard(
     onFocused: (OmniMediaItem) -> Unit,
     modifier: Modifier = Modifier,
     rank: Int? = null,
+    perfProfile: OmniPerformanceProfile = rememberOmniPerformanceProfile(),
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (focused) 1.08f else 1.0f,
+        targetValue = if (focused && perfProfile.enableFocusBounce) 1.08f else 1.0f,
         animationSpec = tween(120, easing = DecelerateEasing),
         label = "posterScale",
     )
@@ -562,7 +572,7 @@ fun HongguoPosterCard(
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
-                if (focused) shadowElevation = 10.dp.toPx()
+                if (focused && perfProfile.enableFocusShadow) shadowElevation = 10.dp.toPx()
             }
             .tvInteractive(interaction, onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -584,6 +594,7 @@ fun HongguoPosterCard(
             BiliAsyncImage(
                 url = item.cover,
                 resizeSuffix = "@240w_300h_1c.webp",
+                maxDecodePx = perfProfile.coverMaxDecodePx,
                 modifier = Modifier.fillMaxSize(),
             )
             if (rank != null) {
@@ -647,8 +658,8 @@ fun HongguoTheaterHomeFeed(
     firstRowFocusRequester: FocusRequester = remember { FocusRequester() },
     topBarFocusRequester: FocusRequester? = null,
 ) {
-    val context = LocalContext.current
-    val liteMode = remember(context) { AerialPrefs.isLitePerformanceMode(context) }
+    val perfProfile = rememberOmniPerformanceProfile()
+    val liteMode = perfProfile.isLowPowerTier
     val listState = rememberLazyListState()
     var pendingFocusedItem by remember(items.firstOrNull()?.id) { mutableStateOf(items.firstOrNull()) }
     var focusedItem by remember(items.firstOrNull()?.id) { mutableStateOf(items.firstOrNull()) }
@@ -699,7 +710,10 @@ fun HongguoTheaterHomeFeed(
                     .padding(top = topPadding, start = 108.dp, end = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                HongguoHeroBanner(item = focusedItem ?: items.firstOrNull())
+                HongguoHeroBanner(
+                    item = focusedItem ?: items.firstOrNull(),
+                    perfProfile = perfProfile,
+                )
 
                 LazyColumn(
                     state = listState,
@@ -727,6 +741,7 @@ fun HongguoTheaterHomeFeed(
                                         item = card,
                                         rank = idx + 1,
                                         liteMode = liteMode,
+                                        perfProfile = perfProfile,
                                         onClick = { onPlayItem(card, items) },
                                         onFocused = {
                                             pendingFocusedItem = it
@@ -751,7 +766,7 @@ fun HongguoTheaterHomeFeed(
                         key = { rowIdx, _ -> "hg_grid_$rowIdx" },
                         contentType = { _, _ -> "hg_poster_row" },
                     ) { rowIdx, rowItems ->
-                        if (rowIdx >= moreRows.size - 2) {
+                        if (rowIdx >= moreRows.size - perfProfile.beyondBoundsItemCount.coerceAtLeast(1)) {
                             LaunchedEffect(items.size) { onLoadMore() }
                         }
                         Row(
@@ -761,6 +776,7 @@ fun HongguoTheaterHomeFeed(
                             rowItems.forEachIndexed { colIdx, card ->
                                 HongguoPosterCard(
                                     item = card,
+                                    perfProfile = perfProfile,
                                     onClick = { onPlayItem(card, items) },
                                     onFocused = {
                                         pendingFocusedItem = it

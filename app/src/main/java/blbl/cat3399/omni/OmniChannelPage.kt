@@ -82,6 +82,7 @@ fun OmniChannelPage(
     onPlayOmniVideo: (OmniMediaItem, List<OmniMediaItem>) -> Unit,
 ) {
     val context = LocalContext.current
+    val perf = rememberOmniPerformanceProfile()
     val scope = rememberCoroutineScope()
     val client = remember(context) { OmniCoreClient(context) }
     val m3 = LocalBiliGlassVisualConfig.current.m3Tonal
@@ -142,11 +143,12 @@ fun OmniChannelPage(
         runCatching { backFocus.requestFocus() }
     }
 
-    val shouldLoadMore by remember {
+    val preloadLookahead = (perf.beyondBoundsItemCount * 2).coerceIn(2, 8)
+    val shouldLoadMore by remember(preloadLookahead) {
         derivedStateOf {
             val layout = gridState.layoutInfo
             val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-            lastVisible >= (layout.totalItemsCount - 6).coerceAtLeast(0) && layout.totalItemsCount > 0
+            lastVisible >= (layout.totalItemsCount - preloadLookahead).coerceAtLeast(0) && layout.totalItemsCount > 0
         }
     }
     LaunchedEffect(shouldLoadMore) {
@@ -171,9 +173,9 @@ fun OmniChannelPage(
                 }
             },
     ) {
-        // Low-res static backdrop (zero GPU blur)
+        // Low-res static backdrop (zero GPU blur; disabled on low-RAM tier)
         val bannerCover = initAvatar ?: items.firstOrNull()?.cover
-        if (!bannerCover.isNullOrBlank()) {
+        if (perf.enableAmbientBackdrop && !bannerCover.isNullOrBlank()) {
             OmniStaticAmbientBackdrop(
                 coverUrl = bannerCover,
                 intensity = 0.26f,
@@ -351,13 +353,14 @@ private fun ChannelOmniVideoTile(
     item: OmniMediaItem,
     onClick: () -> Unit,
 ) {
+    val perf = rememberOmniPerformanceProfile()
     val m3 = LocalBiliGlassVisualConfig.current.m3Tonal
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     Column(
         modifier = Modifier
             .graphicsLayer {
-                val s = if (focused) 1.04f else 1f
+                val s = if (focused && perf.enableFocusBounce) 1.04f else 1f
                 scaleX = s
                 scaleY = s
             }
@@ -380,6 +383,7 @@ private fun ChannelOmniVideoTile(
             BiliAsyncImage(
                 url = item.cover,
                 resizeSuffix = null,
+                maxDecodePx = perf.coverMaxDecodePx,
                 modifier = Modifier.fillMaxSize(),
             )
             val badge = item.badge.ifBlank { formatDurationSec(item.durationSec) }
