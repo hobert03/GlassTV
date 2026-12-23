@@ -1,7 +1,12 @@
 package blbl.cat3399.aerial.ui
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import androidx.compose.ui.res.stringResource
+import blbl.cat3399.BlblApp
+import blbl.cat3399.R
+import blbl.cat3399.aerial.glass.ImageCacheCleaner
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
@@ -107,15 +112,15 @@ import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.feature.live.LivePlayerActivity
 import blbl.cat3399.feature.login.QrLoginActivity
 
-private enum class MainTab(val label: String, val icon: GlassIcon) {
-    Home("首頁", GlassIcon.Home),
-    Shorts("Shorts", GlassIcon.Shorts),
-    Dynamic("動態", GlassIcon.Dynamic),
-    Bangumi("番劇", GlassIcon.Bangumi),
-    Live("直播", GlassIcon.Live),
-    Search("搜尋", GlassIcon.Search),
-    My("我的", GlassIcon.Person),
-    Settings("設定", GlassIcon.Settings),
+private enum class MainTab(val labelRes: Int, val icon: GlassIcon) {
+    Home(R.string.nav_home, GlassIcon.Home),
+    Shorts(R.string.nav_shorts, GlassIcon.Shorts),
+    Dynamic(R.string.nav_dynamic, GlassIcon.Dynamic),
+    Bangumi(R.string.nav_bangumi, GlassIcon.Bangumi),
+    Live(R.string.nav_live, GlassIcon.Live),
+    Search(R.string.nav_search, GlassIcon.Search),
+    My(R.string.nav_my, GlassIcon.Person),
+    Settings(R.string.nav_settings, GlassIcon.Settings),
 }
 
 private enum class OmniPlatform(val id: String, val label: String) {
@@ -150,6 +155,10 @@ class AerialMainActivity : ComponentActivity() {
     private var pendingUpSpace by mutableStateOf<PendingUpSpace?>(null)
     private var pendingOmniChannel by mutableStateOf<PendingOmniChannel?>(null)
 
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LocaleHelper.wrap(newBase))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Immersive.apply(this, true)
@@ -172,8 +181,10 @@ class AerialMainActivity : ComponentActivity() {
                     BiliClient.clearLoginSession()
                     accountRefreshKey++
                 },
+                onLanguageChanged = { recreate() },
             )
         }
+        window.decorView.post { BlblApp.onFirstFrameDrawn() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -313,6 +324,7 @@ private fun AerialMainRoot(
     onPlayLive: (LiveRoomCard) -> Unit,
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
+    onLanguageChanged: () -> Unit = {},
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var lockedCoreMode by remember { mutableStateOf(AerialPrefs.getLockedCoreMode(context)) }
@@ -490,10 +502,10 @@ private fun AerialMainRoot(
         // Deferred mounting: in OMNI_CORE picker state, do NOT compose HomeFeedPage or start any core.
         if (lockedCoreMode == CoreMode.OMNI_CORE && showPlatformPicker) {
             val pickerPlatforms = listOf(
-                OmniPickerPlatform("bili", "B 站", "B", GlassPalette.BiliPink, "原生核"),
-                OmniPickerPlatform("youtube", "YouTube", "Y", Color(0xFFFF0033), "外站核"),
-                OmniPickerPlatform("douyin", "抖音", "抖", Color(0xFFFE2C55), "豎屏流"),
-                OmniPickerPlatform("hongguo", "紅果", "紅", Color(0xFFFF4D4F), "短劇庫"),
+                OmniPickerPlatform("bili", stringResource(R.string.platform_bili), "B", GlassPalette.BiliPink, stringResource(R.string.platform_picker_tag_native)),
+                OmniPickerPlatform("youtube", stringResource(R.string.platform_youtube), "Y", Color(0xFFFF0033), stringResource(R.string.platform_picker_tag_omni)),
+                OmniPickerPlatform("douyin", stringResource(R.string.platform_douyin), "抖", Color(0xFFFE2C55), stringResource(R.string.platform_picker_tag_vertical)),
+                OmniPickerPlatform("hongguo", stringResource(R.string.platform_hongguo), "紅", Color(0xFFFF4D4F), stringResource(R.string.platform_picker_tag_drama)),
             )
             OmniPlatformPicker(
                 platforms = pickerPlatforms,
@@ -502,6 +514,7 @@ private fun AerialMainRoot(
                     activePlatform = target
                     activeTab = MainTab.Home
                     showPlatformPicker = false
+                    ImageCacheCleaner.checkAndCleanIfNeededAsync(context)
                 },
                 onOpenSettings = {
                     activePlatform = OmniPlatform.Bili
@@ -745,6 +758,7 @@ private fun AerialMainRoot(
                                         checkingUpdate = checkingUpdate,
                                         updateStatusText = updateStatusText,
                                         onCheckUpdate = { triggerUpdateCheck(silent = false) },
+                                        onLanguageChanged = onLanguageChanged,
                                     )
                                 }
                             }
@@ -1170,7 +1184,7 @@ private fun NavRailItem(
     ) {
         GlassGlyph(tab.icon, tint = fg, size = 19.dp)
         BasicText(
-            text = tab.label,
+            text = stringResource(tab.labelRes),
             style = GlassType.Caption.copy(color = fg),
             maxLines = 1,
         )

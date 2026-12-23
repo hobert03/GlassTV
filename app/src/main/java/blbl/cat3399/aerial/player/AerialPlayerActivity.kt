@@ -2,6 +2,7 @@
 
 package blbl.cat3399.aerial.player
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -122,6 +123,7 @@ import blbl.cat3399.aerial.glass.GlassType
 import blbl.cat3399.aerial.glass.liquidGlassSurface
 import blbl.cat3399.aerial.ui.AerialMainActivity
 import blbl.cat3399.aerial.ui.AerialPrefs
+import blbl.cat3399.aerial.ui.LocaleHelper
 import blbl.cat3399.aerial.ui.formatBiliTimestamp
 import blbl.cat3399.aerial.ui.formatDurationSec
 import blbl.cat3399.core.api.BiliApi
@@ -197,6 +199,10 @@ class AerialPlayerActivity : ComponentActivity() {
     }
 
     private var onKeyHandler: ((KeyEvent) -> Boolean)? = null
+
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LocaleHelper.wrap(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

@@ -22,6 +22,8 @@ enum class CoreMode {
 
 object AerialPrefs {
     private const val FILE = "aerial_bili_prefs"
+    const val PREFS_FILE_NAME = FILE
+    const val KEY_APP_LANGUAGE = "app_language"
     const val KEY_CORE_MODE = "core_mode"
     const val KEY_CORE_LOCKED = "core_locked"
     private const val KEY_DOLBY_MODE = "dolby_decoder_mode"
@@ -46,6 +48,19 @@ object AerialPrefs {
 
     private fun sp(context: Context) =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+
+    /**
+     * Persisted UI & core language tag ("zh-HK", "zh-TW", "zh-CN", "en").
+     * Defaults to "zh-HK" (Traditional Chinese - Hong Kong) on fresh installs.
+     */
+    fun getAppLanguage(context: Context): String =
+        LocaleHelper.normalizeLanguageTag(sp(context).getString(KEY_APP_LANGUAGE, LocaleHelper.DEFAULT_LANGUAGE))
+
+    fun setAppLanguage(context: Context, languageTag: String) {
+        val normalized = LocaleHelper.normalizeLanguageTag(languageTag)
+        // Synchronous commit so an immediate Activity.recreate() reads the updated tag.
+        sp(context).edit().putString(KEY_APP_LANGUAGE, normalized).commit()
+    }
 
     @Synchronized
     fun getLockedCoreMode(context: Context): CoreMode? {
