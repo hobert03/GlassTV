@@ -75,7 +75,7 @@ func (c *Client) resolveTVOAuthClient(ctx context.Context) (clientID, clientSecr
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/tv", nil)
 	if err == nil {
 		req.Header.Set("User-Agent", tvCobaltUA)
-		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+		req.Header.Set("Accept-Language", c.Locale().AcceptLanguage)
 		if resp, rerr := c.http.Do(req); rerr == nil {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 			resp.Body.Close()
@@ -390,15 +390,19 @@ func (c *Client) tvContext() map[string]any {
 	c.mu.RLock()
 	ver := c.tvClientVersion
 	vis := c.visitorData
+	loc := c.locale
 	c.mu.RUnlock()
 	if ver == "" {
 		ver = defaultTVClientVersion
 	}
+	if loc.Code == "" {
+		loc = ResolveLocale(DefaultLocale)
+	}
 	cl := map[string]any{
 		"clientName":    "TVHTML5",
 		"clientVersion": ver,
-		"hl":            "zh-CN",
-		"gl":            "US",
+		"hl":            loc.HL,
+		"gl":            loc.GL,
 	}
 	if vis != "" {
 		cl["visitorData"] = vis
@@ -432,6 +436,7 @@ func (c *Client) postTVWithToken(ctx context.Context, path string, body map[stri
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", tvCobaltUA)
+		req.Header.Set("Accept-Language", c.Locale().AcceptLanguage)
 		req.Header.Set("Origin", defaultBaseURL)
 		req.Header.Set("Referer", defaultBaseURL+"/tv")
 		req.Header.Set("Authorization", "Bearer "+token)

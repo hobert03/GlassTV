@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+
+	"douyin/internal/yt"
 )
 
 // Short-video display scale modes for touch/mobile playback (Settings.ShortVideoScale).
@@ -32,6 +34,7 @@ var playbackSpeeds = []float64{0.5, 0.75, 1, 1.25, 1.5, 2}
 // Settings are the TV's own (GET/PUT /api/v1/settings).
 type Settings struct {
 	Theme             string   `json:"theme"` // dark oled
+	Locale            string   `json:"locale,omitempty"` // zh-HK | zh-TW | zh-CN | en
 	ProxyURL          string   `json:"proxyUrl"`
 	TVBoxUseProxy     bool     `json:"tvboxUseProxy"`
 	SkipLive          bool     `json:"skipLive"`
@@ -69,7 +72,7 @@ type Settings struct {
 }
 
 var defaultSettings = Settings{
-	Theme: "dark", AutoNext: true, Danmaku: true, DanmakuDensity: 1, DanmakuSize: 1,
+	Theme: "dark", Locale: yt.LocaleZhHK, AutoNext: true, Danmaku: true, DanmakuDensity: 1, DanmakuSize: 1,
 	DanmakuOpacity: 0.85, DanmakuArea: 0.35, Subtitles: true, SubtitleBilingual: true,
 	SubtitleSize: 1, ShortVideoScale: VideoScaleFitCenter, SkipIntroOutro: true, LoudnessNorm: true,
 	DefaultSpeed: 1, DefaultMode: ModeYouTube, TikTokRegion: "US",
@@ -85,8 +88,14 @@ type settingsStore struct {
 
 func openSettings(path string) *settingsStore {
 	st := &settingsStore{path: path, s: defaultSettings, all: append([]Mode(nil), AllModes...)}
+	st.s.Locale = yt.EnvLocale()
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &st.s) // a damaged file leaves the defaults
+	}
+	if norm, ok := yt.ParseLocale(st.s.Locale); ok {
+		st.s.Locale = norm.Code
+	} else {
+		st.s.Locale = yt.EnvLocale()
 	}
 	if st.s.TikTokRegion == "" { // saved empty before it had a default
 		st.s.TikTokRegion = defaultSettings.TikTokRegion
@@ -196,6 +205,13 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	if err := json.Unmarshal(patch, &next); err != nil {
 		return old, old, errBadRequest("设置格式不对：" + err.Error())
 	}
+	if next.Locale == "" {
+		next.Locale = yt.EnvLocale()
+	} else if norm, ok := yt.ParseLocale(next.Locale); ok {
+		next.Locale = norm.Code
+	} else {
+		return old, old, errBadRequest("不支持的语言：" + next.Locale)
+	}
 	if next.DefaultMode != "" {
 		if _, ok := parseModeIn(string(next.DefaultMode), all); !ok {
 			return old, old, errBadRequest("未知模式：" + string(next.DefaultMode))
@@ -240,6 +256,23 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	if next.DefaultMode == "" || slices.Contains(next.HiddenModes, next.DefaultMode) {
 		next.DefaultMode = firstVisibleMode(all, next.HiddenModes)
 	}
+	if err := st.write(next); err != nil {
+		return old, old, err
+	}
+	st.s = next
+	return old, cloneSettings(next), nil
+}
+
+func (st *settingsStore) SetLocale(raw string) (old, cur Settings, err error) {
+	norm, ok := yt.ParseLocale(raw)
+	if !ok {
+		return st.Get(), st.Get(), errBadRequest("不支持的语言：" + raw)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	old = cloneSettings(st.s)
+	next := cloneSettings(st.s)
+	next.Locale = norm.Code
 	if err := st.write(next); err != nil {
 		return old, old, err
 	}

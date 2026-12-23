@@ -20,6 +20,7 @@ import (
 type Config struct {
 	ProfileDir string       // directory for youtube-session.json; "" keeps session in memory
 	ProxyURL   string       // optional explicit overseas proxy; "" follows OS/env proxy
+	Locale     string       // UI/API locale (zh-HK, zh-TW, zh-CN, en); empty reads env or defaults to zh-HK
 	PreferH264 bool         // prefer avc1 (H.264) over av01 (AV1) when selecting formats
 	AllowAV1   bool         // allow av01 (AV1) for >1080p streams (Apple Silicon M3+)
 	HTTPClient *http.Client // optional override for tests
@@ -55,7 +56,32 @@ const (
 	BrowseHistory    = "FEhistory"
 	BrowseWatchLater = "VLWL"
 	BrowseLiked      = "VLLL"
+	BrowsePlaylists  = "FEplaylist_aggregation"
+
+	MembershipPremium     = "PREMIUM"
+	MembershipPremiumLite = "PREMIUM_LITE"
+	MembershipFree        = "FREE"
 )
+
+// NormalizeLibraryBrowseID maps friendly aliases (WL, LL, history, playlists,
+// subscriptions) to canonical YouTube InnerTube browse IDs.
+func NormalizeLibraryBrowseID(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToLower(s) {
+	case "history", "fehistory":
+		return BrowseHistory
+	case "wl", "vlwl", "watch_later", "watchlater":
+		return BrowseWatchLater
+	case "ll", "vlll", "liked", "likes":
+		return BrowseLiked
+	case "playlists", "collections", "feplaylist_aggregation":
+		return BrowsePlaylists
+	case "subs", "subscriptions", "fesubscriptions":
+		return BrowseSubs
+	default:
+		return s
+	}
+}
 
 // Video represents a video card across home, explore, search, channel, and
 // related recommendation lists.
@@ -142,10 +168,19 @@ type Chapter struct {
 
 // SubtitleTrack describes one caption language advertised by playerResponse.
 type SubtitleTrack struct {
-	Lang    string
-	Name    string
-	BaseURL string
-	Auto    bool
+	ID             string
+	Lang           string
+	Name           string
+	BaseURL        string
+	Auto           bool
+	IsTranslatable bool
+}
+
+// PlaybackTracking holds YouTube's videostats playback and watchtime URLs
+// returned in /youtubei/v1/player for syncing TV watch progress to Google.
+type PlaybackTracking struct {
+	PlaybackURL  string
+	WatchtimeURL string
 }
 
 // SubtitleCue is one timed subtitle line with optional translated text.
@@ -194,6 +229,7 @@ type WatchSession struct {
 	HLSManifestURL  string
 	Formats         []Format
 	Subtitles       []SubtitleTrack
+	Tracking        PlaybackTracking
 	ClientVersion   string
 	PlayerJSURL     string
 	VisitorData     string
@@ -236,10 +272,11 @@ type ChannelInfo struct {
 
 // Account holds basic profile info for the signed-in Google/YouTube session.
 type Account struct {
-	Name      string
-	Handle    string
-	Avatar    string
-	ChannelID string
+	Name           string
+	Handle         string
+	Avatar         string
+	ChannelID      string
+	MembershipTier string
 }
 
 // FeedPage is one paginated batch of video cards.
@@ -320,6 +357,7 @@ type Service interface {
 	SetLiked(ctx context.Context, videoID string, like bool) error
 	SetSubscribed(ctx context.Context, channelID string, subscribe bool) error
 	AddToWatchLater(ctx context.Context, videoID string) error
+	ReportWatchtime(ctx context.Context, tracking PlaybackTracking, videoID string, posSec, durSec float64, playing bool) error
 
 	StartDeviceLogin(ctx context.Context) (DeviceAuthCode, error)
 	PollDeviceLogin(ctx context.Context, deviceCode string) (DeviceAuthPollResult, error)
@@ -328,6 +366,8 @@ type Service interface {
 	Account(ctx context.Context) (Account, error)
 	HasSession() bool
 
+	Locale() LocaleProfile
+	SetLocale(code string) (LocaleProfile, error)
 	SetProxy(raw string) error
 	Image(ctx context.Context, rawURL string) ([]byte, error)
 	FetchText(ctx context.Context, rawURL string) (string, error)

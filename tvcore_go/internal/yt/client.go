@@ -49,6 +49,7 @@ type Client struct {
 	sessionSaveMu   sync.Mutex
 	session         persistedSession
 	sessionGen      uint64 // incremented under mu on session replacement
+	locale          LocaleProfile
 	visitorData     string
 	clientVersion   string
 	playerJSURL     string
@@ -66,10 +67,15 @@ type Client struct {
 
 // New creates a new YouTube InnerTube client.
 func New(cfg Config) *Client {
+	initLocale := cfg.Locale
+	if strings.TrimSpace(initLocale) == "" {
+		initLocale = EnvLocale()
+	}
 	c := &Client{
 		cfg:           cfg,
 		baseURL:       strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
 		suggestURL:    strings.TrimRight(strings.TrimSpace(cfg.SuggestURL), "/"),
+		locale:        ResolveLocale(initLocale),
 		clientVersion: defaultClientVersion,
 		transCache:    make(map[string]string),
 		owners:        make(map[string]owner),
@@ -115,11 +121,33 @@ func (c *Client) SetProxy(raw string) error {
 
 func (c *Client) MediaClient() *http.Client { return c.mediaHTTP }
 
+func (c *Client) Locale() LocaleProfile {
+	c.mu.RLock()
+	loc := c.locale
+	c.mu.RUnlock()
+	if loc.Code == "" {
+		return ResolveLocale(DefaultLocale)
+	}
+	return loc
+}
+
+func (c *Client) SetLocale(code string) (LocaleProfile, error) {
+	loc, ok := ParseLocale(code)
+	if !ok {
+		return c.Locale(), errUnsupportedLocale(code)
+	}
+	c.mu.Lock()
+	c.locale = loc
+	c.mu.Unlock()
+	return loc, nil
+}
+
 func (c *Client) MediaHeaders() map[string]string {
 	return map[string]string{
-		"User-Agent": DefaultUA,
-		"Origin":     defaultBaseURL,
-		"Referer":    defaultBaseURL + "/",
+		"User-Agent":      DefaultUA,
+		"Accept-Language": c.Locale().AcceptLanguage,
+		"Origin":          defaultBaseURL,
+		"Referer":         defaultBaseURL + "/",
 	}
 }
 
@@ -139,12 +167,16 @@ func (c *Client) webContext() map[string]any {
 	c.mu.RLock()
 	ver := c.clientVersion
 	vis := c.visitorData
+	loc := c.locale
 	c.mu.RUnlock()
+	if loc.Code == "" {
+		loc = ResolveLocale(DefaultLocale)
+	}
 	cl := map[string]any{
 		"clientName":    "WEB",
 		"clientVersion": ver,
-		"hl":            "zh-CN",
-		"gl":            "US",
+		"hl":            loc.HL,
+		"gl":            loc.GL,
 	}
 	if vis != "" {
 		cl["visitorData"] = vis
@@ -168,6 +200,7 @@ func (c *Client) postInnerTube(ctx context.Context, path string, body map[string
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", DefaultUA)
+	req.Header.Set("Accept-Language", c.Locale().AcceptLanguage)
 	req.Header.Set("Origin", defaultBaseURL)
 	req.Header.Set("Referer", defaultBaseURL+"/")
 	req.Header.Set("X-YouTube-Client-Name", "1")
@@ -224,7 +257,7 @@ func (c *Client) Home(ctx context.Context, continuation string) (FeedPage, error
 	if len(items) == 0 && continuation == "" {
 		return c.topicWall(ctx)
 	}
-	return FeedPage{Items: items, Continuation: cont, HasMore: cont != ""}, nil
+	return withRelatedTail(items, cont), nil
 }
 
 // TopicFeed returns a topic channel's wall. The wall is a fixed set of
@@ -375,7 +408,7 @@ func (c *Client) LibraryFeed(ctx context.Context, browseID, continuation string)
 	if !c.HasSession() {
 		return FeedPage{}, ErrNeedLogin
 	}
-	return c.authBrowseFeed(ctx, browseID, continuation)
+	return c.authBrowseFeed(ctx, NormalizeLibraryBrowseID(browseID), continuation)
 }
 
 func (c *Client) Search(ctx context.Context, query, continuation string) (FeedPage, error) {
@@ -396,12 +429,14 @@ func (c *Client) Suggest(ctx context.Context, query string) ([]string, error) {
 	if q == "" {
 		return nil, nil
 	}
-	u := c.suggestURL + "/complete/search?client=youtube&ds=yt&hl=zh-CN&gl=US&ie=utf-8&oe=utf-8&q=" + url.QueryEscape(q)
+	loc := c.Locale()
+	u := c.suggestURL + "/complete/search?client=youtube&ds=yt&hl=" + url.QueryEscape(loc.HL) + "&gl=" + url.QueryEscape(loc.GL) + "&ie=utf-8&oe=utf-8&q=" + url.QueryEscape(q)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", DefaultUA)
+	req.Header.Set("Accept-Language", loc.AcceptLanguage)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -446,7 +481,7 @@ func (c *Client) fetchPageAs(ctx context.Context, path, cookie string) (string, 
 		return "", err
 	}
 	req.Header.Set("User-Agent", DefaultUA)
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+	req.Header.Set("Accept-Language", c.Locale().AcceptLanguage)
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
 	} else {
@@ -513,7 +548,7 @@ func (c *Client) FastWatchReady() bool {
 // HomeSigning reads the home page's signing material, to get playback
 // signing ready before any video is opened.
 func (c *Client) HomeSigning(ctx context.Context) (PageSigning, error) {
-	htmlStr, err := c.fetchPage(ctx, "/?hl=zh-CN")
+	htmlStr, err := c.fetchPage(ctx, "/?hl="+url.QueryEscape(c.Locale().HL))
 	if err != nil {
 		return PageSigning{}, err
 	}
@@ -622,6 +657,7 @@ func populateWatchFromPlayer(sess *WatchSession, playerResp map[string]any) {
 		}
 	}
 	sess.Subtitles = parseCaptions(playerResp)
+	sess.Tracking = parsePlaybackTracking(playerResp)
 	sess.Loudness = audioConfigLoudness(asMap(getPath(playerResp, "playerConfig", "audioConfig")))
 	// 160×90 frames, as Bilibili's: the level below is too small to read, the one above 3×3 a sheet.
 	sess.Frames = media.StoryboardFrames(asString(getPath(playerResp, "storyboards", "playerStoryboardSpecRenderer", "spec")),
@@ -706,7 +742,7 @@ func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, erro
 		}
 	}
 
-	wp, err := c.loadWatchPage(ctx, "/watch?v="+id+"&hl=zh-CN")
+	wp, err := c.loadWatchPage(ctx, "/watch?v="+id+"&hl="+url.QueryEscape(c.Locale().HL))
 	if err != nil {
 		return nil, err
 	}
@@ -1059,14 +1095,15 @@ func (c *Client) fetchIOSCaptionTracks(ctx context.Context, videoID string) []Su
 	if videoID == "" {
 		return nil
 	}
+	loc := c.Locale()
 	payload := map[string]any{
 		"videoId": videoID,
 		"context": map[string]any{
 			"client": map[string]any{
 				"clientName":    "IOS",
 				"clientVersion": iosClientVersion,
-				"hl":            "en",
-				"gl":            "US",
+				"hl":            loc.HL,
+				"gl":            loc.GL,
 			},
 		},
 	}
@@ -1080,6 +1117,7 @@ func (c *Client) fetchIOSCaptionTracks(ctx context.Context, videoID string) []Su
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", iosUA)
+	req.Header.Set("Accept-Language", loc.AcceptLanguage)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil
@@ -1181,6 +1219,94 @@ func (c *Client) AddToWatchLater(ctx context.Context, videoID string) error {
 	return err
 }
 
+// ReportWatchtime sends TV playback progress to YouTube's playbackTracking
+// endpoints (videostatsPlaybackUrl / videostatsWatchtimeUrl) so watch history
+// and resume position sync back to the signed-in Google account.
+func (c *Client) ReportWatchtime(ctx context.Context, tracking PlaybackTracking, videoID string, posSec, durSec float64, playing bool) error {
+	base := strings.TrimSpace(tracking.WatchtimeURL)
+	if base == "" {
+		base = strings.TrimSpace(tracking.PlaybackURL)
+	}
+	if base == "" {
+		return errors.New("yt: missing playbackTracking url")
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return fmt.Errorf("yt: invalid tracking url: %w", err)
+	}
+	if posSec < 0 {
+		posSec = 0
+	}
+	q := u.Query()
+	loc := c.Locale()
+	if q.Get("docid") == "" && videoID != "" {
+		q.Set("docid", videoID)
+	}
+	q.Set("ns", "yt")
+	q.Set("ver", "2")
+	q.Set("hl", loc.HL)
+	q.Set("gl", loc.GL)
+	if q.Get("cpn") == "" {
+		q.Set("cpn", randomCPN())
+	}
+	posStr := strconv.FormatFloat(posSec, 'f', 3, 64)
+	q.Set("cmt", posStr)
+	q.Set("et", posStr)
+	if st := posSec - 5; st > 0 {
+		q.Set("st", strconv.FormatFloat(st, 'f', 3, 64))
+	} else {
+		q.Set("st", "0")
+	}
+	if durSec > 0 {
+		q.Set("len", strconv.FormatFloat(durSec, 'f', 3, 64))
+	}
+	if playing {
+		q.Set("state", "playing")
+	} else {
+		q.Set("state", "paused")
+	}
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", DefaultUA)
+	req.Header.Set("Accept-Language", loc.AcceptLanguage)
+	req.Header.Set("Origin", defaultBaseURL)
+	req.Header.Set("Referer", defaultBaseURL+"/")
+	if c.hasOAuth() {
+		if tok, terr := c.ensureAccessToken(ctx, false); terr == nil && tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	} else if c.cfg.WebCookies != nil {
+		if ck := c.cfg.WebCookies(); ck != "" {
+			req.Header.Set("Cookie", ck)
+		}
+	}
+	c.applyVisitorHeader(req)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("yt: watchtime HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func randomCPN() string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	var b [16]byte
+	for i := range b {
+		b[i] = alphabet[rand.IntN(len(alphabet))]
+	}
+	return string(b[:])
+}
+
 func (c *Client) Logout() error {
 	c.mu.Lock()
 	c.replaceSessionLocked(persistedSession{})
@@ -1198,14 +1324,14 @@ func parseAccountFromDoc(doc map[string]any) Account {
 			if hdr := asMap(x["activeAccountHeaderRenderer"]); hdr != nil {
 				acc.Name = textOf(hdr["accountName"])
 				acc.Handle = textOf(hdr["channelHandle"])
-				acc.Avatar = bestThumbnail(hdr["accountPhoto"])
+				acc.Avatar = smallAvatarThumbnail(hdr["accountPhoto"])
 			}
 			for _, key := range []string{"accountItem", "accountItemRenderer"} {
 				if item := asMap(x[key]); item != nil {
 					cand := Account{
 						Name:   textOf(item["accountName"]),
 						Handle: textOf(item["channelHandle"]),
-						Avatar: bestThumbnail(item["accountPhoto"]),
+						Avatar: smallAvatarThumbnail(item["accountPhoto"]),
 					}
 					if cand.Handle == "" {
 						cand.Handle = textOf(item["accountByline"])
@@ -1238,7 +1364,33 @@ func parseAccountFromDoc(doc map[string]any) Account {
 	if acc.Name == "" {
 		acc = firstItem
 	}
+	if tier := detectMembershipTier(doc); tier != MembershipFree {
+		acc.MembershipTier = tier
+	}
 	return acc
+}
+
+func mergeAccount(primary, secondary Account) Account {
+	out := primary
+	if out.Name == "" {
+		out.Name = secondary.Name
+	}
+	if out.Handle == "" {
+		out.Handle = secondary.Handle
+	}
+	if out.Avatar == "" {
+		out.Avatar = secondary.Avatar
+	}
+	if out.ChannelID == "" {
+		out.ChannelID = secondary.ChannelID
+	}
+	switch {
+	case primary.MembershipTier == MembershipPremiumLite || secondary.MembershipTier == MembershipPremiumLite:
+		out.MembershipTier = MembershipPremiumLite
+	case primary.MembershipTier == MembershipPremium || secondary.MembershipTier == MembershipPremium:
+		out.MembershipTier = MembershipPremium
+	}
+	return out
 }
 
 func (c *Client) Account(ctx context.Context) (Account, error) {
@@ -1247,6 +1399,40 @@ func (c *Client) Account(ctx context.Context) (Account, error) {
 		return Account{}, ErrNeedLogin
 	}
 	return c.accountForSession(ctx, gen, true)
+}
+
+// AccountMenu fetches account/account_menu to enrich avatar, handle, and Premium tier.
+func (c *Client) AccountMenu(ctx context.Context) (Account, error) {
+	tok, gen := c.oauthSession()
+	if !hasOAuthSession(tok) {
+		return Account{}, ErrNeedLogin
+	}
+	accessToken := func(ctx context.Context, forceRefresh bool) (string, error) {
+		tok, currentGen := c.oauthSession()
+		if currentGen != gen {
+			return "", ErrNeedLogin
+		}
+		return c.accessTokenForSession(ctx, forceRefresh, tok, gen)
+	}
+	doc, err := c.postTVWithToken(ctx, "account/account_menu", map[string]any{"deviceTheme": "DEVICE_THEME_SUPPORTED"}, accessToken)
+	if err != nil {
+		return Account{}, err
+	}
+	menuAcc := parseAccountFromDoc(doc)
+	c.mu.Lock()
+	if c.sessionGen != gen {
+		c.mu.Unlock()
+		return Account{}, ErrNeedLogin
+	}
+	merged := mergeAccount(menuAcc, c.session.Account)
+	if merged.Name != "" {
+		c.session.Account = merged
+	}
+	c.mu.Unlock()
+	if merged.Name != "" {
+		_ = c.saveSession()
+	}
+	return merged, nil
 }
 
 func (c *Client) accountForSession(ctx context.Context, gen uint64, retryUnauthorized bool) (Account, error) {
@@ -1261,15 +1447,16 @@ func (c *Client) accountForSession(ctx context.Context, gen uint64, retryUnautho
 		}
 		return c.accessTokenForSession(ctx, forceRefresh, tok, gen)
 	}
-	var acc Account
+	var listAcc, menuAcc Account
 	if doc, err := c.postTVWithToken(ctx, "account/accounts_list", map[string]any{}, accessToken); err == nil {
-		acc = parseAccountFromDoc(doc)
+		listAcc = parseAccountFromDoc(doc)
 	}
-	if acc.Name == "" {
+	if listAcc.Name == "" {
 		if doc, err := c.postTVWithToken(ctx, "account/account_menu", map[string]any{"deviceTheme": "DEVICE_THEME_SUPPORTED"}, accessToken); err == nil {
-			acc = parseAccountFromDoc(doc)
+			menuAcc = parseAccountFromDoc(doc)
 		}
 	}
+	acc := mergeAccount(listAcc, menuAcc)
 	c.mu.Lock()
 	if c.sessionGen != gen {
 		c.mu.Unlock()

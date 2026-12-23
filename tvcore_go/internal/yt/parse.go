@@ -290,6 +290,64 @@ func bestThumbnail(v any) string {
 	return best
 }
 
+// smallAvatarThumbnail prefers a compact square avatar thumbnail (88px-240px)
+// suitable for TV circular profile badges without downloading oversized banners.
+func smallAvatarThumbnail(v any) string {
+	m := asMap(v)
+	if m == nil {
+		return ""
+	}
+	var list []any
+	if ts := asSlice(m["thumbnails"]); len(ts) > 0 {
+		list = ts
+	} else if srcs := asSlice(m["sources"]); len(srcs) > 0 {
+		list = srcs
+	} else if img := asMap(m["image"]); img != nil {
+		return smallAvatarThumbnail(img)
+	}
+	best := ""
+	bestScore := -1
+	for _, item := range list {
+		im := asMap(item)
+		if im == nil {
+			continue
+		}
+		u := strings.TrimSpace(asString(im["url"]))
+		if u == "" {
+			continue
+		}
+		w := asInt(im["width"])
+		score := 0
+		switch {
+		case w >= 88 && w <= 240:
+			score = 1000 - absInt(w-176)
+		case w > 240 && w <= 480:
+			score = 700 - (w - 240)
+		case w > 0 && w < 88:
+			score = 500 + w
+		case w == 0:
+			score = 400
+		default:
+			score = 100
+		}
+		if best == "" || score > bestScore {
+			best = u
+			bestScore = score
+		}
+	}
+	if strings.HasPrefix(best, "//") {
+		best = "https:" + best
+	}
+	return best
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
 func parseDurationText(s string) int {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -434,8 +492,19 @@ func cardTarget(contentType, contentID string, watch any) (Video, bool) {
 
 func parseLegacyPlaylist(m map[string]any, radio bool) (Video, bool) {
 	watch := getPath(m, "navigationEndpoint", "watchEndpoint")
-	v, ok := cardTarget("PLAYLIST", asString(m["playlistId"]), watch)
+	pid := asString(m["playlistId"])
+	v, ok := cardTarget("PLAYLIST", pid, watch)
 	v.Title = textOf(m["title"])
+	if !ok && pid != "" && v.Title != "" {
+		// Library playlist aggregations (e.g. gridPlaylistRenderer) may omit watchEndpoint.videoId.
+		v = Video{
+			ID:         pid,
+			PlaylistID: pid,
+			IsMix:      radio || strings.HasPrefix(pid, "RD"),
+			Title:      v.Title,
+		}
+		ok = true
+	}
 	if !ok || v.Title == "" {
 		return Video{}, false
 	}
@@ -635,7 +704,7 @@ func collectVideosAndContinuation(root any) ([]Video, string) {
 					add(parseLegacyVideoRenderer(vm))
 				}
 			}
-			for _, key := range []string{"radioRenderer", "compactRadioRenderer", "playlistRenderer", "compactPlaylistRenderer"} {
+			for _, key := range []string{"radioRenderer", "compactRadioRenderer", "playlistRenderer", "compactPlaylistRenderer", "gridPlaylistRenderer"} {
 				if pm := asMap(x[key]); pm != nil {
 					add(parseLegacyPlaylist(pm, key == "radioRenderer" || key == "compactRadioRenderer"))
 				}
@@ -765,14 +834,152 @@ func parseCaptions(playerResp map[string]any) []SubtitleTrack {
 		if name == "" {
 			name = lang
 		}
+		auto := asString(m["kind"]) == "asr"
+		id := strings.TrimSpace(asString(m["vssId"]))
+		if id == "" {
+			if auto {
+				id = "a." + lang
+			} else {
+				id = "." + lang
+			}
+		}
 		out = append(out, SubtitleTrack{
-			Lang:    lang,
-			Name:    name,
-			BaseURL: base,
-			Auto:    asString(m["kind"]) == "asr",
+			ID:             id,
+			Lang:           lang,
+			Name:           name,
+			BaseURL:        base,
+			Auto:           auto,
+			IsTranslatable: m["isTranslatable"] == true,
 		})
 	}
 	return out
+}
+
+func parsePlaybackTracking(playerResp map[string]any) PlaybackTracking {
+	pt := asMap(playerResp["playbackTracking"])
+	if pt == nil {
+		return PlaybackTracking{}
+	}
+	return PlaybackTracking{
+		PlaybackURL:  asString(getPath(pt, "videostatsPlaybackUrl", "baseUrl")),
+		WatchtimeURL: asString(getPath(pt, "videostatsWatchtimeUrl", "baseUrl")),
+	}
+}
+
+// detectMembershipTier inspects InnerTube account_menu / accounts_list payloads
+// for Premium / Premium Lite signals (logo icons, badges, active membership
+// labels), ignoring upsell prompts and falling back to MembershipFree.
+func detectMembershipTier(doc map[string]any) string {
+	if doc == nil {
+		return MembershipFree
+	}
+	hasPremiumLite := false
+	hasPremium := false
+
+	isUpsell := func(low string) bool {
+		for _, kw := range []string{
+			"get youtube premium", "get premium", "try it free", "try premium",
+			"upgrade", "join premium", "free trial",
+			"取得 youtube premium", "訂閱 youtube premium", "免費試用",
+			"购买 youtube premium", "订阅 youtube premium", "免费试用",
+		} {
+			if strings.Contains(low, kw) {
+				return true
+			}
+		}
+		return false
+	}
+
+	checkText := func(s string) {
+		low := strings.ToLower(strings.TrimSpace(s))
+		if low == "" || isUpsell(low) {
+			return
+		}
+		if strings.Contains(low, "premium lite") {
+			hasPremiumLite = true
+			return
+		}
+		if strings.Contains(low, "youtube premium") ||
+			low == "premium" ||
+			strings.Contains(low, "premium benefits") ||
+			strings.Contains(low, "your premium") ||
+			strings.Contains(low, "premium 會員") ||
+			strings.Contains(low, "premium 会员") ||
+			strings.Contains(low, "premium 福利") {
+			hasPremium = true
+		}
+	}
+
+	var walk func(node any)
+	walk = func(node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			for _, iconKey := range []string{"icon", "iconImage"} {
+				if ic := strings.ToUpper(asString(getPath(x, iconKey, "iconType"))); ic != "" {
+					switch {
+					case strings.Contains(ic, "PREMIUM_LITE"):
+						hasPremiumLite = true
+					case ic == "YOUTUBE_PREMIUM_LOGO" || ic == "YOUTUBE_PREMIERE_LOGO" || ic == "PREMIUM_BADGE" || ic == "MONETIZATION_ON_PREMIUM":
+						hasPremium = true
+					}
+				}
+			}
+			if logo := asMap(x["topbarLogoRenderer"]); logo != nil {
+				checkText(asString(logo["tooltipText"]))
+				checkText(textOf(logo["tooltipText"]))
+			}
+			if badge := asMap(x["metadataBadgeRenderer"]); badge != nil {
+				checkText(asString(badge["label"]))
+				checkText(asString(badge["tooltip"]))
+				if strings.Contains(strings.ToUpper(asString(badge["style"])), "PREMIUM_LITE") {
+					hasPremiumLite = true
+				} else if strings.Contains(strings.ToUpper(asString(badge["style"])), "PREMIUM") {
+					hasPremium = true
+				}
+			}
+			if hdr := asMap(x["activeAccountHeaderRenderer"]); hdr != nil {
+				checkText(textOf(hdr["manageAccountTitle"]))
+				checkText(textOf(hdr["accountByline"]))
+				checkText(textOf(hdr["membershipStatus"]))
+			}
+			if link := asMap(x["compactLinkRenderer"]); link != nil {
+				checkText(textOf(link["title"]))
+				checkText(textOf(link["subtitle"]))
+			}
+			if item := asMap(x["accountItem"]); item != nil {
+				checkText(textOf(item["accountByline"]))
+				checkText(textOf(item["membershipStatus"]))
+			}
+			if item := asMap(x["accountItemRenderer"]); item != nil {
+				checkText(textOf(item["accountByline"]))
+				checkText(textOf(item["membershipStatus"]))
+			}
+			if tier := strings.ToUpper(strings.TrimSpace(asString(x["membershipTier"]))); tier != "" {
+				switch tier {
+				case MembershipPremiumLite:
+					hasPremiumLite = true
+				case MembershipPremium:
+					hasPremium = true
+				}
+			}
+			for _, v := range x {
+				walk(v)
+			}
+		case []any:
+			for _, it := range x {
+				walk(it)
+			}
+		}
+	}
+	walk(doc)
+
+	if hasPremiumLite {
+		return MembershipPremiumLite
+	}
+	if hasPremium {
+		return MembershipPremium
+	}
+	return MembershipFree
 }
 
 func parseChapters(initData map[string]any, desc string) []Chapter {

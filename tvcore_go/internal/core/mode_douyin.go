@@ -2345,3 +2345,63 @@ func shortHubItems(mode Mode, vs []dy.Video) []hub.Item {
 	}
 	return out
 }
+
+// PreResolve resolves only the next Douyin short-video playback URL (and
+// optional tiny HEAD metadata probe) without starting a decoder or buffering
+// media bytes.
+func (m *dyMode) PreResolve(ctx context.Context, req PreResolveRequest) (PreResolveEntry, error) {
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		return PreResolveEntry{}, errBadRequest("缺少视频 id")
+	}
+	v, _, err := m.lookupVideo(ctx, id)
+	if err != nil {
+		return PreResolveEntry{}, dyErr(err)
+	}
+	var (
+		playURL string
+		quality string
+		headers map[string]string
+	)
+	if v.Live != nil {
+		headers = dyLiveHeaders
+		idx := matchLiveStreamIndex(v.Live.Streams, req.Quality)
+		if idx >= 0 {
+			st := v.Live.Streams[idx]
+			playURL = firstNonEmptyString(st.FLV, st.URL, st.BackupFLV, st.BackupURL)
+			quality = st.Name
+		}
+		if playURL == "" {
+			playURL = firstNonEmptyString(v.Live.HLS, v.Live.H264HLS)
+		}
+	} else {
+		headers = dyVideoHeaders
+		want := strings.TrimSpace(req.Quality)
+		if want == "" && m.e != nil && m.e.settings != nil {
+			want = m.e.settings.Get().PreferredQuality
+		}
+		if pick, ok := vodQuality(v, want); ok {
+			playURL = pick.URL
+			quality = pick.Name
+		} else {
+			playURL = v.PlayURL
+			quality = smartQuality
+		}
+	}
+	if playURL == "" {
+		return PreResolveEntry{}, ErrUnsupported("这个抖音作品没有可预解析的播放地址")
+	}
+	entry := PreResolveEntry{
+		Source:     ModeDouyin,
+		ID:         id,
+		Quality:    quality,
+		PlayURL:    playURL,
+		StreamType: streamType(playURL),
+		Headers:    headers,
+	}
+	if req.Probe {
+		ct, cl, status := probeHeadMetadata(ctx, playURL, headers, nil)
+		entry.ContentType, entry.ContentLength, entry.StatusCode = ct, cl, status
+	}
+	return entry, nil
+}

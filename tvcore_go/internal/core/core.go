@@ -24,16 +24,18 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/netproxy"
+	"douyin/internal/yt"
 )
 
 // Config is startCore's configJson.
 type Config struct {
-	DeviceID        string           `json:"deviceId"`
-	DeviceName      string           `json:"deviceName"`
-	AppVersion      string           `json:"appVersion"`
-	SystemProxy     string           `json:"systemProxy"`
-	EnableRemoteWeb bool             `json:"enableRemoteWeb"`
-	APIPort         int              `json:"apiPort"`
+	DeviceID        string `json:"deviceId"`
+	DeviceName      string `json:"deviceName"`
+	AppVersion      string `json:"appVersion"`
+	Locale          string `json:"locale,omitempty"`
+	SystemProxy     string `json:"systemProxy"`
+	EnableRemoteWeb bool   `json:"enableRemoteWeb"`
+	APIPort         int    `json:"apiPort"`
 	RemotePort      int    `json:"remotePort"`
 	ConfigDir       string `json:"-"`
 }
@@ -61,8 +63,9 @@ type Core struct {
 	// import, from the old adapters' final flush through the last file write.
 	profileMu sync.RWMutex
 
-	api    *http.Server
-	hidden *hiddenStore
+	api        *http.Server
+	hidden     *hiddenStore
+	preResolve *preResolveCache
 
 	mu       sync.Mutex
 	sessions []*PlayScope // newest last; the oldest beyond keepSessions are released
@@ -108,11 +111,17 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 		return nil, err
 	}
 	settings := openSettings(filepath.Join(dataDir, "tv-settings.json"))
+	if strings.TrimSpace(cfg.Locale) != "" {
+		if norm, ok := yt.ParseLocale(cfg.Locale); ok {
+			_, _, _ = settings.SetLocale(norm.Code)
+		}
+	}
 	c := &Core{
-		cfg:      cfg,
-		modes:    map[Mode]*lazyMode{},
-		modeList: append([]Mode(nil), builtinModes...),
-		hidden:   openHidden(filepath.Join(dataDir, "hub-hidden.json")),
+		cfg:        cfg,
+		modes:      map[Mode]*lazyMode{},
+		modeList:   append([]Mode(nil), builtinModes...),
+		hidden:     openHidden(filepath.Join(dataDir, "hub-hidden.json")),
+		preResolve: newPreResolveCache(defaultPreResolveMaxEntries, defaultPreResolveTTL),
 	}
 	c.env = &env{
 		dataDir:    dataDir,
@@ -224,6 +233,9 @@ func (c *Core) snapshotLazyModes() []*lazyMode {
 // Trim answers Android's onTrimMemory: the modes drop their caches, and the
 // heap goes back to the OS.
 func (c *Core) Trim(level int) {
+	if c.preResolve != nil {
+		c.preResolve.Clear()
+	}
 	c.profileMu.RLock()
 	for _, l := range c.snapshotLazyModes() {
 		if a := l.loaded(); a != nil {
