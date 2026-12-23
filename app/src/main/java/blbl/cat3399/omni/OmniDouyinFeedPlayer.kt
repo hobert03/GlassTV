@@ -210,6 +210,16 @@ fun OmniDouyinFeedPlayer(
             loadMoreMetadataIfNeeded()
         }
 
+        // Pre-resolve N+1 stream URL in Go Core only (strictly single ExoPlayer instance).
+        if (mode == "douyin" || mode == "hongguo") {
+            val nextItem = queue.getOrNull(index + 1)
+            if (nextItem != null && nextItem.id.isNotBlank()) {
+                scope.launch {
+                    runCatching { client.preResolve(source = mode, id = nextItem.id) }
+                }
+            }
+        }
+
         scope.launch {
             runCatching { client.play(mode, target.id) }
                 .onSuccess { session ->

@@ -8,6 +8,10 @@ import blbl.cat3399.aerial.ui.AerialPrefs
 import blbl.cat3399.aerial.ui.CoreMode
 import blbl.cat3399.core.log.AppLog
 import dev.margbug.mydouyin.tv.core.CoreBridge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -23,6 +27,7 @@ object OmniCoreManager {
     private const val LIB_NAME = "mydouyin_core"
 
     private val lock = Any()
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var loaded: Boolean = false
@@ -91,6 +96,11 @@ object OmniCoreManager {
                 if (cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
                     cachedConfig = cfg
                     started = true
+                    // Sync active app language to Go Core hot-reload endpoint on first start.
+                    val lang = AerialPrefs.getAppLanguage(appContext)
+                    bgScope.launch {
+                        runCatching { OmniCoreClient(appContext).setLocaleSilently(lang) }
+                    }
                     // WebView bridge is now strictly lazy-started via ensureWebViewBridge()
                     // when switching to YouTube so Douyin/Hongguo consume zero WebView RAM.
                 } else {

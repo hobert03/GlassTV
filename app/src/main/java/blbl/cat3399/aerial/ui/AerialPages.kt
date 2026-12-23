@@ -71,6 +71,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import blbl.cat3399.BuildConfig
@@ -128,6 +130,7 @@ import blbl.cat3399.omni.OmniCoreClient
 import blbl.cat3399.omni.OmniCoreManager
 import blbl.cat3399.omni.OmniHistoryStore
 import blbl.cat3399.omni.OmniMediaItem
+import blbl.cat3399.omni.rememberOmniPerformanceProfile
 import blbl.cat3399.omni.OmniTvFocusCapsule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -2599,10 +2602,25 @@ fun OmniSearchPage(
     }
 }
 
+private data class YtLibraryTab(
+    val sectionId: String,
+    val label: String,
+)
+
+private val YT_LIBRARY_TABS = listOf(
+    YtLibraryTab("FEhistory", "觀看記錄"),
+    YtLibraryTab("WL", "稍後觀看"),
+    YtLibraryTab("LL", "喜歡的影片"),
+    YtLibraryTab("FEplaylist_aggregation", "播放清單"),
+    YtLibraryTab("FEsubscriptions", "訂閱頻道"),
+)
+
 /**
  * Per-platform "My" page (`youtube`, `douyin`, `hongguo`):
- * - Account login / logout / switch platform card
- * - Platform-isolated local watch history with resume & clear
+ * - Account login / logout / switch platform card (with YouTube avatar + Premium/Lite pill)
+ * - For YouTube: horizontal tabs backed by `GET /api/youtube/library`
+ *   (FEhistory, WL, LL, FEplaylist_aggregation, FEsubscriptions)
+ * - Platform-isolated local watch history fallback with resume & clear
  */
 @Composable
 fun OmniMinePage(
@@ -2617,11 +2635,43 @@ fun OmniMinePage(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val client = remember(context) { OmniCoreClient(context) }
+    val perf = rememberOmniPerformanceProfile()
     var authStatus by remember(platformId) { mutableStateOf<OmniAuthStatus?>(null) }
     var watchHistory by remember(platformId) { mutableStateOf(OmniHistoryStore.listWatch(context, platformId)) }
     var hongguoFavorites by remember(platformId) { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
     var historySynced by remember(platformId) { mutableStateOf(false) }
     var busyLogout by remember { mutableStateOf(false) }
+
+    // YouTube library tab state
+    var ytSelectedSection by remember(platformId) { mutableStateOf(YT_LIBRARY_TABS.first().sectionId) }
+    var ytLibItems by remember(platformId, ytSelectedSection) { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var ytLibCursor by remember(platformId, ytSelectedSection) { mutableStateOf("") }
+    var ytLibLoading by remember(platformId, ytSelectedSection) { mutableStateOf(false) }
+    var ytLibError by remember(platformId, ytSelectedSection) { mutableStateOf<String?>(null) }
+
+    fun loadYtLibrary(section: String, reset: Boolean) {
+        if (platformId != "youtube" || !OmniCoreManager.isLoaded()) return
+        if (ytLibLoading) return
+        if (!reset && ytLibCursor.isBlank()) return
+        val cursor = if (reset) "" else ytLibCursor
+        ytLibLoading = true
+        if (reset) {
+            ytLibError = null
+        }
+        scope.launch {
+            runCatching { client.getYouTubeLibrary(section, cursor) }
+                .onSuccess { page ->
+                    val merged = if (reset) page.items else (ytLibItems + page.items).distinctBy { it.stableKey() }
+                    ytLibItems = merged
+                    ytLibCursor = page.nextCursor
+                    ytLibError = null
+                }
+                .onFailure { err ->
+                    if (reset) ytLibError = err.message ?: "載入失敗"
+                }
+            ytLibLoading = false
+        }
+    }
 
     LaunchedEffect(platformId) {
         watchHistory = OmniHistoryStore.listWatch(context, platformId)
@@ -2644,6 +2694,22 @@ fun OmniMinePage(
         }
     }
 
+    LaunchedEffect(platformId, ytSelectedSection, authStatus?.signedIn) {
+        if (platformId == "youtube" && authStatus?.signedIn == true && OmniCoreManager.isLoaded()) {
+            loadYtLibrary(ytSelectedSection, reset = true)
+        }
+    }
+
+    val tierPillText = if (platformId == "youtube") {
+        when (authStatus?.membershipTier) {
+            "PREMIUM" -> "YouTube Premium"
+            "PREMIUM_LITE" -> "Premium Lite"
+            else -> null
+        }
+    } else {
+        null
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2658,14 +2724,75 @@ fun OmniMinePage(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    BasicText("$platformLabel · 我的", style = GlassType.Title)
-                    val stText = if (authStatus?.signedIn == true) {
-                        "已登入${if (!authStatus?.account.isNullOrBlank()) " · ${authStatus?.account}" else ""}"
-                    } else {
-                        "尚未登入 $platformLabel 帳號"
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (platformId == "youtube") {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val avatar = authStatus?.avatarUrl?.takeIf { it.isNotBlank() }
+                            if (avatar != null) {
+                                BiliAsyncImage(
+                                    url = avatar,
+                                    resizeSuffix = null,
+                                    modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                )
+                            } else {
+                                GlassGlyph(
+                                    icon = GlassIcon.Person,
+                                    tint = Color.White.copy(alpha = 0.82f),
+                                    size = 24.dp,
+                                )
+                            }
+                        }
                     }
-                    BasicText(stText, style = GlassType.Callout.copy(color = GlassPalette.SecondaryLabel))
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val titleText = if (platformId == "youtube" && !authStatus?.accountName.isNullOrBlank()) {
+                                authStatus?.accountName.orEmpty()
+                            } else {
+                                "$platformLabel · 我的"
+                            }
+                            BasicText(titleText, style = GlassType.Title)
+                            if (tierPillText != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(999.dp))
+                                        .border(0.75.dp, Color.White.copy(alpha = 0.30f), RoundedCornerShape(999.dp))
+                                        .padding(horizontal = 10.dp, vertical = 3.dp),
+                                ) {
+                                    BasicText(
+                                        text = tierPillText,
+                                        style = GlassType.Badge.copy(
+                                            color = Color.White.copy(alpha = 0.92f),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        ),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        val stText = if (authStatus?.signedIn == true) {
+                            val detail = listOfNotNull(
+                                authStatus?.handle?.takeIf { it.isNotBlank() },
+                                authStatus?.account?.takeIf { it.isNotBlank() },
+                            ).firstOrNull()
+                            "已登入${if (!detail.isNullOrBlank()) " · $detail" else ""}"
+                        } else {
+                            "尚未登入 $platformLabel 帳號"
+                        }
+                        BasicText(stText, style = GlassType.Callout.copy(color = GlassPalette.SecondaryLabel))
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (authStatus?.signedIn == true) {
@@ -2677,6 +2804,8 @@ fun OmniMinePage(
                                 scope.launch {
                                     runCatching { client.logout(platformId) }
                                     authStatus = OmniAuthStatus(platformId, signedIn = false)
+                                    ytLibItems = emptyList()
+                                    ytLibCursor = ""
                                     busyLogout = false
                                     onAuthChanged()
                                 }
@@ -2696,6 +2825,43 @@ fun OmniMinePage(
                     )
                 }
             }
+        }
+
+        if (platformId == "youtube" && authStatus?.signedIn == true) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(end = 8.dp),
+            ) {
+                items(YT_LIBRARY_TABS, key = { it.sectionId }) { tab ->
+                    GlassPillButton(
+                        text = tab.label,
+                        selected = ytSelectedSection == tab.sectionId,
+                        accentColor = Color(0xFFFF0033),
+                        onClick = { ytSelectedSection = tab.sectionId },
+                    )
+                }
+            }
+            val displayItems = if (ytLibItems.isNotEmpty() || ytSelectedSection != "FEhistory") {
+                ytLibItems
+            } else {
+                watchHistory
+            }
+            val cards = remember(displayItems) { displayItems.map { it.toVideoCard() } }
+            val activeLabel = YT_LIBRARY_TABS.firstOrNull { it.sectionId == ytSelectedSection }?.label.orEmpty()
+            VideoGridBody(
+                items = cards,
+                loading = ytLibLoading && displayItems.isEmpty(),
+                errorMsg = if (displayItems.isEmpty()) ytLibError else null,
+                emptyText = "尚無「$activeLabel」內容",
+                onRetry = { loadYtLibrary(ytSelectedSection, reset = true) },
+                onLoadMore = { loadYtLibrary(ytSelectedSection, reset = false) },
+                onPlayVideo = { card ->
+                    val target = displayItems.firstOrNull { it.stableKey() == card.bvid } ?: return@VideoGridBody
+                    onPlayOmniVideo(target, displayItems)
+                },
+                onCoverFocused = onCoverFocused,
+            )
+            return@Column
         }
 
         if (platformId == "hongguo" && hongguoFavorites.isNotEmpty()) {

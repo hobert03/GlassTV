@@ -23,6 +23,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -66,6 +67,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
 import blbl.cat3399.BuildConfig
 import blbl.cat3399.aerial.glass.AmbientCoverBackdrop
 import blbl.cat3399.aerial.glass.BiliAsyncImage
@@ -92,7 +95,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import blbl.cat3399.omni.OmniAuthStatus
 import blbl.cat3399.omni.OmniChannelPage
+import blbl.cat3399.omni.OmniCoreClient
 import blbl.cat3399.omni.OmniCoreManager
 import blbl.cat3399.omni.OmniDouyinFeedPlayer
 import blbl.cat3399.omni.OmniLoginDialog
@@ -369,6 +374,8 @@ private fun AerialMainRoot(
     var omniReady by remember { mutableStateOf(false) }
     var omniStarting by remember { mutableStateOf(false) }
     var omniError by remember { mutableStateOf<String?>(null) }
+    var ytAuthStatus by remember { mutableStateOf<OmniAuthStatus?>(null) }
+    var omniAuthTick by remember { mutableStateOf(0) }
     var focusedCover by remember { mutableStateOf<String?>(null) }
     var ambientEnabled by remember { mutableStateOf(AerialPrefs.isAmbientBackdropEnabled(context)) }
     var account by remember { mutableStateOf(AccountSummary(isLogin = BiliClient.cookies.hasSessData())) }
@@ -410,6 +417,22 @@ private fun AerialMainRoot(
         }
     }
 
+    LaunchedEffect(lockedCoreMode, showPlatformPicker, omniReady) {
+        if (lockedCoreMode == CoreMode.OMNI_CORE && (showPlatformPicker || omniReady) && OmniCoreManager.isLoaded()) {
+            withContext(Dispatchers.IO) {
+                runCatching { OmniCoreClient(context).warmup(listOf("douyin", "hongguo")) }
+            }
+        }
+    }
+
+    LaunchedEffect(lockedCoreMode, omniReady, omniAuthTick) {
+        if (lockedCoreMode != CoreMode.OMNI_CORE || !omniReady) return@LaunchedEffect
+        val st = withContext(Dispatchers.IO) {
+            runCatching { OmniCoreClient(context).getAuthStatus()["youtube"] }.getOrNull()
+        }
+        if (st != null) ytAuthStatus = st
+    }
+
     LaunchedEffect(lockedCoreMode, activePlatform, showPlatformPicker) {
         if (lockedCoreMode != CoreMode.OMNI_CORE || showPlatformPicker || activePlatform == OmniPlatform.Bili) {
             return@LaunchedEffect
@@ -428,6 +451,9 @@ private fun AerialMainRoot(
             omniError = null
             if (activePlatform == OmniPlatform.YouTube) {
                 OmniCoreManager.ensureWebViewBridge(context)
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { OmniCoreClient(context).warmup(listOf("douyin", "hongguo")) }
             }
         } else {
             omniReady = false
@@ -533,6 +559,7 @@ private fun AerialMainRoot(
                     onDismiss = { omniLoginTarget = null },
                     onSuccess = {
                         omniLoginTarget = null
+                        omniAuthTick += 1
                     },
                 )
             }
@@ -702,6 +729,7 @@ private fun AerialMainRoot(
                                             onPlayOmniVideo = onPlayOmniVideo,
                                             onCoverFocused = { focusedCover = it },
                                             onAuthChanged = {
+                                                omniAuthTick += 1
                                                 omniReady = false
                                                 omniStarting = true
                                                 updateScope.launch {
@@ -814,14 +842,56 @@ private fun AerialMainRoot(
                                                 resizeSuffix = "@96w_96h_1c.webp",
                                                 modifier = Modifier.fillMaxSize().clip(CircleShape),
                                             )
+                                        } else if (isExternalPlatform && activePlatform == OmniPlatform.YouTube) {
+                                            val ytAvatar = ytAuthStatus?.avatarUrl?.takeIf { it.isNotBlank() }
+                                            if (ytAvatar != null) {
+                                                BiliAsyncImage(
+                                                    url = ytAvatar,
+                                                    resizeSuffix = null,
+                                                    modifier = Modifier.fillMaxSize().clip(CircleShape),
+                                                )
+                                            } else {
+                                                GlassGlyph(
+                                                    icon = GlassIcon.Person,
+                                                    tint = if (badgeFocused) Color(0xFF111113) else Color.White.copy(alpha = 0.88f),
+                                                    size = 22.dp,
+                                                )
+                                            }
                                         } else {
                                             val badgeGlyph = when {
                                                 !isExternalPlatform -> "B"
-                                                activePlatform == OmniPlatform.YouTube -> "Y"
                                                 activePlatform == OmniPlatform.Douyin -> "抖"
                                                 else -> "紅"
                                             }
                                             BasicText(badgeGlyph, style = GlassType.Title.copy(color = badgeColor))
+                                        }
+                                    }
+                                    val ytTier = if (isExternalPlatform && activePlatform == OmniPlatform.YouTube) {
+                                        ytAuthStatus?.membershipTier.orEmpty()
+                                    } else {
+                                        ""
+                                    }
+                                    val tierPillLabel = when (ytTier) {
+                                        "PREMIUM" -> "Premium"
+                                        "PREMIUM_LITE" -> "Lite"
+                                        else -> null
+                                    }
+                                    if (tierPillLabel != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .background(Color.White.copy(alpha = 0.08f), RoundedCornerShape(999.dp))
+                                                .border(0.75.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(999.dp))
+                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                        ) {
+                                            BasicText(
+                                                text = tierPillLabel,
+                                                style = GlassType.Badge.copy(
+                                                    color = Color.White.copy(alpha = 0.90f),
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                ),
+                                                maxLines = 1,
+                                            )
                                         }
                                     }
                                     Spacer(Modifier.height(4.dp))

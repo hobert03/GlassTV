@@ -121,6 +121,13 @@ import blbl.cat3399.aerial.glass.GlassPillButton
 import blbl.cat3399.aerial.glass.GlassSurface
 import blbl.cat3399.aerial.glass.GlassType
 import blbl.cat3399.aerial.glass.liquidGlassSurface
+import blbl.cat3399.aerial.subtitle.DrawerOptionItem
+import blbl.cat3399.aerial.subtitle.MediaComprehensiveDrawer
+import blbl.cat3399.aerial.subtitle.SubtitleCue
+import blbl.cat3399.aerial.subtitle.SubtitleEngine
+import blbl.cat3399.aerial.subtitle.SubtitleFontSize
+import blbl.cat3399.aerial.subtitle.SubtitleOverlay
+import blbl.cat3399.aerial.subtitle.SubtitleTrackOption
 import blbl.cat3399.aerial.ui.AerialMainActivity
 import blbl.cat3399.aerial.ui.AerialPrefs
 import blbl.cat3399.aerial.ui.LocaleHelper
@@ -129,6 +136,7 @@ import blbl.cat3399.aerial.ui.formatDurationSec
 import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.model.VideoCard
+import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.ui.Immersive
 import blbl.cat3399.feature.player.danmaku.DanmakuConfig
 import blbl.cat3399.feature.player.danmaku.DanmakuFontWeight
@@ -137,6 +145,7 @@ import blbl.cat3399.feature.player.danmaku.DanmakuView
 import blbl.cat3399.omni.DouyinQueueDrawer
 import blbl.cat3399.omni.HongguoEpisodeGridDrawer
 import blbl.cat3399.omni.OmniAmbientIntensity
+import blbl.cat3399.omni.OmniAudioTrack
 import blbl.cat3399.omni.OmniCapsuleAction
 import blbl.cat3399.omni.OmniComment
 import blbl.cat3399.omni.OmniCommentsDrawer
@@ -144,12 +153,16 @@ import blbl.cat3399.omni.OmniCoreClient
 import blbl.cat3399.omni.OmniDrawerKind
 import blbl.cat3399.omni.OmniHistoryStore
 import blbl.cat3399.omni.OmniMediaItem
+import blbl.cat3399.omni.OmniPlaylistInfo
 import blbl.cat3399.omni.OmniQuality
 import blbl.cat3399.omni.OmniStaticAmbientBackdrop
 import blbl.cat3399.omni.OmniThreeStateHud
 import blbl.cat3399.omni.OmniVerticalCoverOverlay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -407,10 +420,25 @@ private fun AerialPlayerScreen(
     var clockText by remember { mutableStateOf("") }
 
     val playPauseFocus = remember { FocusRequester() }
+    val comprehensiveBtnFocus = remember { FocusRequester() }
     val drawerFocus = remember { FocusRequester() }
     val drawerCloseFocus = remember { FocusRequester() }
     val drawerTabFocus = remember { FocusRequester() }
     var danmakuViewRef by remember { mutableStateOf<DanmakuView?>(null) }
+
+    // v1.2 YouTube & Subtitle engine state (zero MediaSource rebuild!)
+    var omniAudioTracks by remember { mutableStateOf<List<OmniAudioTrack>>(emptyList()) }
+    var selectedOmniAudioTrack by remember { mutableStateOf("") }
+    var omniRelated by remember { mutableStateOf<List<OmniMediaItem>>(emptyList()) }
+    var omniPlaylist by remember { mutableStateOf<OmniPlaylistInfo?>(null) }
+    var subtitleOptions by remember { mutableStateOf<List<SubtitleTrackOption>>(emptyList()) }
+    var activeSubtitleId by remember { mutableStateOf<String?>(null) }
+    var activeSubtitleCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
+    var activeSubtitleText by remember { mutableStateOf<String?>(null) }
+    var subtitleFontSize by remember { mutableStateOf(SubtitleFontSize.MEDIUM) }
+    var subtitleHint by remember { mutableStateOf<String?>(null) }
+    var showComprehensiveDrawer by remember { mutableStateOf(false) }
+    var lastYtWatchtimeSyncMs by remember { mutableLongStateOf(0L) }
 
     fun showToast(msg: String) {
         toastMsg = msg
@@ -464,9 +492,60 @@ private fun AerialPlayerScreen(
     }
 
     var exoPlayer by remember { mutableStateOf(buildExoPlayer(decoderMode)) }
+
+    fun loadSubtitleTrack(track: SubtitleTrackOption?) {
+        activeSubtitleId = track?.id
+        activeSubtitleCues = emptyList()
+        activeSubtitleText = null
+        if (track == null || track.url.isBlank()) return
+        val expectedId = track.id
+        scope.launch {
+            val cues = withContext(Dispatchers.IO) {
+                runCatching {
+                    val req = Request.Builder().url(track.url).get().build()
+                    val body = OmniCoreClient.SHARED_HTTP_CLIENT.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use ""
+                        resp.body?.string().orEmpty()
+                    }
+                    when (track.format) {
+                        "bili_json" -> SubtitleEngine.parseBiliJson(body)
+                        "json3" -> SubtitleEngine.parseYouTubeJson3(body)
+                        else -> SubtitleEngine.parseWebVtt(body)
+                    }
+                }.getOrDefault(emptyList())
+            }
+            if (activeSubtitleId == expectedId) {
+                activeSubtitleCues = cues
+                activeSubtitleText = SubtitleEngine.findActiveCueText(cues, exoPlayer.currentPosition.coerceAtLeast(0L))
+            }
+        }
+    }
+
+    fun reportYouTubeWatchtime(playing: Boolean, finished: Boolean = false) {
+        if (sourceMode != "youtube" || omniMediaId.isBlank()) return
+        val posSec = (exoPlayer.currentPosition / 1000.0).coerceAtLeast(0.0)
+        val durSec = (exoPlayer.duration / 1000.0).coerceAtLeast(0.0)
+        val vid = omniMediaId
+        lastYtWatchtimeSyncMs = SystemClock.uptimeMillis()
+        scope.launch {
+            runCatching {
+                omniClient.reportYouTubeWatchtime(
+                    videoId = vid,
+                    positionSec = posSec,
+                    durationSec = durSec,
+                    playing = playing,
+                    finished = finished,
+                )
+            }
+        }
+    }
     var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
 
     fun reportProgress() {
+        if (sourceMode == "youtube") {
+            reportYouTubeWatchtime(playing = false, finished = false)
+            return
+        }
         if (isOmni) return
         val curAid = bundle?.aid ?: aid
         val curCid = bundle?.cid ?: cid
@@ -562,6 +641,9 @@ private fun AerialPlayerScreen(
             object : Player.Listener {
                 override fun onIsPlayingChanged(playing: Boolean) {
                     isPlaying = playing
+                    if (!playing && sourceMode == "youtube") {
+                        reportYouTubeWatchtime(playing = false, finished = false)
+                    }
                 }
 
                 override fun onRenderedFirstFrame() {
@@ -841,6 +923,34 @@ private fun AerialPlayerScreen(
                     launch { runCatching { BiliApi.archiveFavoured(bvid = bvArg, aid = aidArg) }.onSuccess { favoured = it } }
                 }
 
+                // Load Bilibili subtitles (x/player/wbi/v2) without rebuilding MediaSource
+                if (resolved.bvid.isNotBlank() && resolved.cid > 0L) {
+                    launch {
+                        val prefLang = AerialPrefs.getAppLanguage(activity)
+                        runCatching { BiliApi.playerWbiV2(resolved.bvid, resolved.cid) }
+                            .onSuccess { wbi ->
+                                val subArr = wbi.optJSONObject("data")
+                                    ?.optJSONObject("subtitle")
+                                    ?.optJSONArray("subtitles")
+                                val opts = SubtitleEngine.parseBiliSubtitleList(subArr, prefLang)
+                                subtitleOptions = opts
+                                subtitleHint = if (opts.isEmpty() && !BiliClient.cookies.hasSessData()) {
+                                    "登入 B 站帳戶以獲取 AI 自動字幕"
+                                } else {
+                                    null
+                                }
+                            }
+                            .onFailure {
+                                subtitleOptions = emptyList()
+                                subtitleHint = if (!BiliClient.cookies.hasSessData()) {
+                                    "登入 B 站帳戶以獲取 AI 自動字幕"
+                                } else {
+                                    null
+                                }
+                            }
+                    }
+                }
+
                 // Load initial danmaku segment matching start position
                 if (resolved.cid > 0L) {
                     val initSeg = ((resumeMs / 360_000L).toInt() + 1).coerceAtLeast(1)
@@ -858,7 +968,12 @@ private fun AerialPlayerScreen(
     }
     loadTargetRef = ::loadTarget
 
-    fun loadOmniTarget(target: OmniMediaItem, startPosSec: Int = 0, qualityOverride: String = selectedOmniQuality) {
+    fun loadOmniTarget(
+        target: OmniMediaItem,
+        startPosSec: Int = 0,
+        qualityOverride: String = selectedOmniQuality,
+        audioTrackOverride: String = selectedOmniAudioTrack,
+    ) {
         val myToken = switchToken + 1L
         switchToken = myToken
         firstFrameRendered = false
@@ -911,7 +1026,14 @@ private fun AerialPlayerScreen(
         resizeMode = if (omniIsVertical) AspectRatioFrameLayout.RESIZE_MODE_FIT else resizeMode
 
         scope.launch {
-            runCatching { omniClient.play(sourceMode, target.id, qualityOverride) }
+            runCatching {
+                omniClient.play(
+                    mode = sourceMode,
+                    mediaId = target.id,
+                    quality = qualityOverride,
+                    audioTrack = audioTrackOverride,
+                )
+            }
                 .onSuccess { session ->
                     if (myToken != switchToken) {
                         // Stale generation response: release its Go proxy buffer immediately
@@ -936,8 +1058,29 @@ private fun AerialPlayerScreen(
                     if (session.qualities.isNotEmpty()) {
                         omniQualities = session.qualities
                     }
+                    omniAudioTracks = session.audioTracks
+                    omniRelated = session.related
+                    omniPlaylist = session.playlist
+                    val ytSubs = SubtitleEngine.buildYouTubeSubtitleOptions(
+                        tracks = session.subtitleTracks,
+                        preferredLang = AerialPrefs.getAppLanguage(activity),
+                    )
+                    subtitleOptions = ytSubs
+                    subtitleHint = null
+                    activeSubtitleId = null
+                    activeSubtitleCues = emptyList()
+                    activeSubtitleText = null
                     if (session.isVertical) {
                         omniIsVertical = true
+                    }
+                    // Pre-resolve next Douyin/Hongguo item in Go Core only (single ExoPlayer instance).
+                    if ((sourceMode == "douyin" || sourceMode == "hongguo") && (omniIsVertical || session.isVertical)) {
+                        val nextItem = initOmniQueue.getOrNull(omniQueueIndex + 1) ?: session.nextCard
+                        if (nextItem != null && nextItem.id.isNotBlank() && nextItem.id != target.id) {
+                            scope.launch {
+                                runCatching { omniClient.preResolve(source = sourceMode, id = nextItem.id) }
+                            }
+                        }
                     }
                     if (session.streamUrl.isBlank()) {
                         loadingMsg = null
@@ -1047,6 +1190,20 @@ private fun AerialPlayerScreen(
             positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             durationMs = exoPlayer.duration.coerceAtLeast(0L)
             bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+            // O(log n) subtitle lookup without rebuilding MediaSource
+            if (activeSubtitleCues.isNotEmpty()) {
+                val cueText = SubtitleEngine.findActiveCueText(activeSubtitleCues, positionMs)
+                if (cueText != activeSubtitleText) activeSubtitleText = cueText
+            } else if (activeSubtitleText != null) {
+                activeSubtitleText = null
+            }
+            // Periodic YouTube watchtime sync (every 15s while playing)
+            if (sourceMode == "youtube" && isPlaying && omniMediaId.isNotBlank()) {
+                val nowUptime = SystemClock.uptimeMillis()
+                if (nowUptime - lastYtWatchtimeSyncMs >= 15_000L) {
+                    reportYouTubeWatchtime(playing = true, finished = false)
+                }
+            }
             // Dynamically load additional 6-minute danmaku segments for long videos!
             val curCid = bundle?.cid ?: cid
             if (curCid > 0L && danmakuEnabled && durationMs > 0L) {
@@ -1427,8 +1584,8 @@ private fun AerialPlayerScreen(
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_DOWN -> {
-                    if (!osdVisible && drawerTab == null) {
-                        if (isOmni && initOmniQueue.size > 1) {
+                    if (!osdVisible && drawerTab == null && !showComprehensiveDrawer) {
+                        if (isShortVertical && initOmniQueue.size > 1) {
                             switchOmniQueue(+1)
                         } else {
                             osdVisible = true
@@ -1439,12 +1596,11 @@ private fun AerialPlayerScreen(
                     }
                 }
                 KeyEvent.KEYCODE_DPAD_UP -> {
-                    if (!osdVisible && drawerTab == null) {
-                        if (isOmni && initOmniQueue.size > 1) {
+                    if (!osdVisible && drawerTab == null && !showComprehensiveDrawer) {
+                        if (isShortVertical && initOmniQueue.size > 1) {
                             switchOmniQueue(-1)
                         } else {
                             osdVisible = true
-                            drawerTab = PlayerDrawerTab.Audio
                         }
                         true
                     } else {
@@ -1745,6 +1901,15 @@ private fun AerialPlayerScreen(
                 )
             }
         }
+
+        // 2b. Zero-GPU-blur Compose Subtitle Overlay (O(log n) binary search)
+        SubtitleOverlay(
+            text = activeSubtitleText,
+            fontSize = subtitleFontSize,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = if (osdVisible) 168.dp else 44.dp),
+        )
 
         // 3. Loading / Error Card
         val err = errorMsg
@@ -2210,45 +2375,43 @@ private fun AerialPlayerScreen(
                                     }
                                 },
                             )
-                            // Audio pill: Double-D icon ONLY when Dolby Atmos is active; crisp Audio waveform otherwise!
+                            }
+                            // Unified "綜合" button merging Quality / Audio / Subtitle into one 3-tab drawer
+                            val qualityBadgeText = if (!isOmni) {
+                                activeVideo?.labelHk ?: "自動"
+                            } else {
+                                omniQualities.firstOrNull {
+                                    it.id == selectedOmniQuality || (selectedOmniQuality.isBlank() && it.active)
+                                }?.label ?: "自動"
+                            }
+                            val activeSubOpt = subtitleOptions.firstOrNull { it.id == activeSubtitleId }
+                            val subBadgeText = when {
+                                activeSubOpt == null -> null
+                                activeSubOpt.isAiGenerated -> "AI"
+                                else -> "CC"
+                            }
+                            val compLabel = buildString {
+                                append("綜合")
+                                val detail = listOfNotNull(qualityBadgeText.takeIf { it.isNotBlank() }, subBadgeText).joinToString(" · ")
+                                if (detail.isNotBlank()) append("  ").append(detail)
+                            }
                             GlassPillButton(
-                                text = activeAudio?.labelHk ?: "音質",
-                                selected = isDolbyActive || drawerTab == PlayerDrawerTab.Audio,
+                                text = compLabel,
+                                selected = isDolbyActive || showComprehensiveDrawer,
                                 accentColor = if (isDolbyActive) GlassPalette.DolbyGold else GlassPalette.Accent,
                                 leadingIcon = { tint ->
                                     GlassGlyph(
-                                        icon = if (isDolbyActive) GlassIcon.Dolby else GlassIcon.Audio,
+                                        icon = if (isDolbyActive) GlassIcon.Dolby else GlassIcon.Quality,
                                         tint = tint,
                                         size = 15.dp,
                                     )
                                 },
-                                onClick = { drawerTab = PlayerDrawerTab.Audio },
+                                onClick = {
+                                    drawerTab = null
+                                    showComprehensiveDrawer = true
+                                },
+                                modifier = Modifier.focusRequester(comprehensiveBtnFocus),
                             )
-                            GlassPillButton(
-                                text = activeVideo?.labelHk ?: "畫質",
-                                selected = drawerTab == PlayerDrawerTab.Quality,
-                                onClick = { drawerTab = PlayerDrawerTab.Quality },
-                            )
-                            }
-                            if (sourceMode == "youtube" && omniQualities.isNotEmpty()) {
-                                val ytQLabel = omniQualities.firstOrNull { it.id == selectedOmniQuality || (selectedOmniQuality.isBlank() && it.active) }?.label
-                                    ?: selectedOmniQuality.ifBlank { "自動" }
-                                GlassPillButton(
-                                    text = ytQLabel,
-                                    selected = selectedOmniQuality.isNotBlank(),
-                                    accentColor = GlassPalette.Accent,
-                                    onClick = {
-                                        val idx = omniQualities.indexOfFirst { it.id == selectedOmniQuality }.let { if (it < 0) 0 else it }
-                                        val nextQ = omniQualities[(idx + 1) % omniQualities.size]
-                                        val savedPos = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
-                                        selectedOmniQuality = nextQ.id
-                                        showToast("切換清晰度：${nextQ.label}")
-                                        val cur = initOmniQueue.getOrNull(omniQueueIndex)
-                                            ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
-                                        loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = nextQ.id)
-                                    },
-                                )
-                            }
                             GlassPillButton(
                                 text = "${speed}x",
                                 selected = speed != 1.0f || drawerTab == PlayerDrawerTab.Speed,
@@ -2265,9 +2428,13 @@ private fun AerialPlayerScreen(
                                     },
                                 )
                             }
-                            if (!isOmni || isHongguo) {
+                            if (!isOmni || isHongguo || sourceMode == "youtube") {
                                 GlassPillButton(
-                                    text = if (isHongguo) "選集" else "選集/推薦",
+                                    text = when {
+                                        isHongguo -> "選集"
+                                        sourceMode == "youtube" -> "合集/推薦"
+                                        else -> "選集/推薦"
+                                    },
                                     selected = drawerTab == PlayerDrawerTab.Parts,
                                     onClick = { drawerTab = PlayerDrawerTab.Parts },
                                 )
@@ -2665,7 +2832,67 @@ private fun AerialPlayerScreen(
                                     .take(20)
                             }
                             val showParts = parts.size > 1
-                            if (isHongguo) {
+                            if (sourceMode == "youtube") {
+                                val ytPlItems = omniPlaylist?.items.orEmpty()
+                                val ytRelItems = omniRelated
+                                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                                    if (ytPlItems.isNotEmpty()) {
+                                        item(contentType = "section_header") {
+                                            val plTitle = omniPlaylist?.title?.takeIf { it.isNotBlank() } ?: "播放清單"
+                                            BasicText("$plTitle (${ytPlItems.size})", style = GlassType.Headline)
+                                        }
+                                        itemsIndexed(ytPlItems, key = { idx, it -> "ytpl_${it.id}_$idx" }) { idx, item ->
+                                            val isCur = item.id == omniMediaId
+                                            GlassPillButton(
+                                                text = item.title.ifBlank { item.id },
+                                                trailingText = if (isCur) "播放中" else formatDurationSec(item.durationSec),
+                                                selected = isCur,
+                                                accentColor = Color(0xFFFF0033),
+                                                onClick = {
+                                                    drawerTab = null
+                                                    loadOmniTarget(item, startPosSec = 0)
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .then(if (idx == 0) Modifier.focusRequester(drawerFocus) else Modifier),
+                                            )
+                                        }
+                                    }
+                                    if (ytRelItems.isNotEmpty()) {
+                                        item(contentType = "section_header") {
+                                            BasicText("推薦觀看 (${ytRelItems.size})", style = GlassType.Headline)
+                                        }
+                                        itemsIndexed(ytRelItems, key = { idx, it -> "ytrel_${it.id}_$idx" }) { idx, item ->
+                                            val card = VideoCard(
+                                                bvid = item.id,
+                                                aid = 0L,
+                                                cid = null,
+                                                title = item.title,
+                                                coverUrl = item.cover,
+                                                durationSec = item.durationSec,
+                                                ownerName = item.author,
+                                                ownerFace = null,
+                                                view = null,
+                                                danmaku = null,
+                                                pubDate = null,
+                                                pubDateText = null,
+                                            )
+                                            RelatedVideoRow(
+                                                card = card,
+                                                modifier = if (ytPlItems.isEmpty() && idx == 0) Modifier.focusRequester(drawerFocus) else Modifier,
+                                            ) {
+                                                drawerTab = null
+                                                loadOmniTarget(item, startPosSec = 0)
+                                            }
+                                        }
+                                    }
+                                    if (ytPlItems.isEmpty() && ytRelItems.isEmpty()) {
+                                        item(contentType = "empty") {
+                                            BasicText("暫無合集或推薦內容", style = GlassType.Callout)
+                                        }
+                                    }
+                                }
+                            } else if (isHongguo) {
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
                                     item(contentType = "section_header") {
                                         BasicText("短劇選集 (${omniEpisodes.size})", style = GlassType.Headline)
@@ -2838,6 +3065,124 @@ private fun AerialPlayerScreen(
                 }
             }
         }
+        // Unified 3-tab "綜合" drawer (Quality / Audio / Subtitle) with focus restore
+        val compQualityOptions = remember(isOmni, bundle?.videoOptions, activeVideo, omniQualities, selectedOmniQuality) {
+            if (!isOmni) {
+                bundle?.videoOptions.orEmpty().map { v ->
+                    DrawerOptionItem(
+                        id = "${v.qn}_${v.codecLabel}",
+                        label = v.labelHk,
+                        subtitle = v.codecLabel,
+                        selected = activeVideo?.qn == v.qn && activeVideo?.codecLabel == v.codecLabel,
+                    )
+                }
+            } else {
+                omniQualities.map { q ->
+                    DrawerOptionItem(
+                        id = q.id,
+                        label = q.label,
+                        selected = q.id == selectedOmniQuality || (selectedOmniQuality.isBlank() && q.active),
+                    )
+                }
+            }
+        }
+        val compAudioOptions = remember(isOmni, bundle?.audioOptions, activeAudio, omniAudioTracks, selectedOmniAudioTrack) {
+            if (!isOmni) {
+                bundle?.audioOptions.orEmpty().map { a ->
+                    DrawerOptionItem(
+                        id = a.id.toString(),
+                        label = a.labelHk,
+                        selected = activeAudio?.id == a.id,
+                    )
+                }
+            } else {
+                omniAudioTracks.map { t ->
+                    val tag = buildList {
+                        if (t.isOriginal) add("原音")
+                        if (t.isAutoDubbed) add("AI 配音")
+                    }.joinToString(" · ")
+                    DrawerOptionItem(
+                        id = t.id,
+                        label = t.label,
+                        subtitle = tag,
+                        selected = t.id == selectedOmniAudioTrack || (selectedOmniAudioTrack.isBlank() && t.active),
+                    )
+                }
+            }
+        }
+        val compSubtitleOptions = remember(subtitleOptions, activeSubtitleId) {
+            subtitleOptions.map { s ->
+                DrawerOptionItem(
+                    id = s.id,
+                    label = s.label,
+                    subtitle = if (s.isTranslated) "自動翻譯" else s.languageCode,
+                    selected = s.id == activeSubtitleId,
+                )
+            }
+        }
+        MediaComprehensiveDrawer(
+            visible = showComprehensiveDrawer,
+            qualityOptions = compQualityOptions,
+            audioOptions = compAudioOptions,
+            subtitleOptions = compSubtitleOptions,
+            subtitleFontSize = subtitleFontSize,
+            subtitleHint = subtitleHint,
+            onSelectQuality = { id ->
+                if (!isOmni) {
+                    val v = bundle?.videoOptions.orEmpty().firstOrNull { "${it.qn}_${it.codecLabel}" == id }
+                    if (v != null) {
+                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        activeVideo = v
+                        prepareMediaSource(exoPlayer, v, activeAudio, bundle?.progressiveUrl, pos)
+                        showToast("切換清晰度：${v.labelHk}")
+                    }
+                } else {
+                    val savedPos = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
+                    selectedOmniQuality = id
+                    val cur = initOmniQueue.getOrNull(omniQueueIndex)
+                        ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
+                    loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = id)
+                    showToast("切換清晰度")
+                }
+                showComprehensiveDrawer = false
+                runCatching { comprehensiveBtnFocus.requestFocus() }
+            },
+            onSelectAudio = { id ->
+                if (!isOmni) {
+                    val a = bundle?.audioOptions.orEmpty().firstOrNull { it.id.toString() == id }
+                    if (a != null) {
+                        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        activeAudio = a
+                        prepareMediaSource(exoPlayer, activeVideo, a, bundle?.progressiveUrl, pos)
+                        showToast("切換音質：${a.labelHk}")
+                    }
+                } else {
+                    val savedPos = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
+                    selectedOmniAudioTrack = id
+                    val cur = initOmniQueue.getOrNull(omniQueueIndex)
+                        ?: OmniMediaItem(source = sourceMode, id = omniMediaId, title = title, author = owner, cover = cover, isVertical = omniIsVertical)
+                    loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = selectedOmniQuality, audioTrackOverride = id)
+                    showToast("切換音軌")
+                }
+                showComprehensiveDrawer = false
+                runCatching { comprehensiveBtnFocus.requestFocus() }
+            },
+            onSelectSubtitle = { id ->
+                val opt = if (id == null) null else subtitleOptions.firstOrNull { it.id == id }
+                loadSubtitleTrack(opt)
+                showToast(if (opt == null) "已關閉字幕" else "字幕：${opt.label}")
+                showComprehensiveDrawer = false
+                runCatching { comprehensiveBtnFocus.requestFocus() }
+            },
+            onSelectSubtitleFontSize = { sz ->
+                subtitleFontSize = sz
+                showToast("字幕字號：${sz.label}")
+            },
+            onClose = {
+                showComprehensiveDrawer = false
+                runCatching { comprehensiveBtnFocus.requestFocus() }
+            },
+        )
             },
         )
     }
