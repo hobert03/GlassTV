@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [1.2] - 2026-12-23
+
+### 新增
+- **多語言切換**：支援 `繁體中文（香港）`（預設）、`繁體中文（台灣）`、`简体中文`、`English`，於設定頁即時切換並熱同步 Go Core（`POST /api/locale`）與 YouTube 推薦語系。
+- **Bilibili & YouTube 字幕引擎**：支援人工 CC、B 站 `[AI]` 字幕、YouTube `[AI]`（ASR）與自動翻譯字幕；採用純 Compose 覆蓋層與二分搜尋渲染，支援小／中／大字號且切換零重緩衝。
+- **「綜合」三欄抽屜**：將 16:9 播放器控制列的清晰度、音質／音軌、字幕整合為單一零 GPU 模糊三欄抽屜（`MediaComprehensiveDrawer`），並支援 D-Pad 焦點還原。
+- **YouTube 帳號與媒體庫**：側欄接入 Google 圓形頭像與 `YouTube Premium` / `Premium Lite` 標籤；「我的」頁面整合觀看記錄（`FEhistory`）、稍後觀看、喜歡的影片、播放清單、訂閱頻道，並支援電視端觀看進度雲端回報（`POST /api/youtube/watchtime`）。
+- **200MB 圖片快取自動清理**：為自建圖片磁碟快取加入 `200 MB` 上限與自動清理機制（`ImageCacheCleaner`），並於設定頁顯示即時快取用量與手動清理入口。
+- **Go Core 開源同步**：將精簡三平台 Go Core 原始碼（`tvcore_go/`）併入主倉庫，並補齊 `THIRD_PARTY_NOTICES.md` 上游授權聲明。
+
+### 優化與變更
+- **YouTube 16:9 播放器**：移除 16:9 上下鍵切條行為（僅保留於 9:16 豎屏），恢復原生控制列、合集（Playlist）、相關推薦（Watch Next）與多語音軌切換，並隱藏三連、彈幕等 B 站獨有控件。
+- **YouTube 首頁去重**：於 Go Core 加入 Session 級 `seenVideoIds` 去重、修正 `continuation` 分頁鏈接並限制相鄰重複頻道出現頻率。
+
+### 效能與輕量化
+- **抖音／紅果提速**：新增共用 HTTP/2 連線背景預熱（`POST /api/warmup`）與 9:16 下一條串流 URL 預解析快取（`POST /api/preresolve`），維持單一 ExoPlayer 實例。
+- **冷啟動與全站分級**：`BlblApp.onCreate()` 維持零阻塞，非關鍵初始化延後至首幀繪製完成後執行；將 `DeviceProfileEngine` 性能分級（`OmniPerformanceProfile`）全面套用至 `omni/` 外站頁面。
+  
 ## 0.1.24
 
 1. 修复 0.1.22 升级到 0.1.23 后部分设备无法启动的bug
