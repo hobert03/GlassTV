@@ -14,15 +14,13 @@ type Mode string
 
 const (
 	ModeYouTube Mode = "youtube"
-	ModeDouyin  Mode = "douyin"
-	ModeHongguo Mode = "hongguo"
 )
 
-// builtinModes are the 3 compiled-in Go modes for GlassTV Omni Core.
-var builtinModes = []Mode{ModeYouTube, ModeDouyin, ModeHongguo}
+// builtinModes is the slimmed YouTube-only compiled-in Go mode for GlassTV.
+var builtinModes = []Mode{ModeYouTube}
 
-// AllModes is the default mode order (3 platforms only).
-var AllModes = []Mode{ModeYouTube, ModeDouyin, ModeHongguo}
+// AllModes is the default mode order (YouTube only).
+var AllModes = []Mode{ModeYouTube}
 
 // modes is the default mode list; each Core instance maintains its own dynamic list.
 var modes = AllModes

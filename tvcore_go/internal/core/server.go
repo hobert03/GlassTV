@@ -68,8 +68,6 @@ func (c *Core) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/danmaku/ws", c.liveDanmaku)
 	mode("GET /api/v1/hub/history", c.history)
 	mode("DELETE /api/v1/hub/history", c.deleteHistory)
-	mode("DELETE /api/v1/hongguo/reservations", c.hgDeleteReservation)
-	mode("POST /api/v1/hongguo/sync", c.hgSync)
 	mode("GET /api/v1/auth/status", c.authStatus)
 	mode("POST /api/v1/auth/{mode}/qr/start", c.qrStart)
 	mode("GET /api/v1/auth/{mode}/qr/poll", c.qrPoll)
@@ -682,10 +680,6 @@ func (c *Core) itemCard(it hub.Item) MediaCard {
 	if meta.IsVertical {
 		card.Aspect = Aspect9x16
 	}
-	switch m {
-	case ModeHongguo:
-		card.CoverFormat, card.Aspect = "heic", Aspect3x4
-	}
 	if !it.WatchedAt.IsZero() {
 		at := it.WatchedAt.UTC()
 		card.WatchedAt = &at
@@ -711,9 +705,6 @@ func (c *Core) deleteHistory(r *http.Request) (any, error) {
 			var a adapter
 			if l := c.lazyModeOf(m); l != nil {
 				a = l.loaded()
-			}
-			if a == nil && m == ModeHongguo {
-				a, _ = c.modeLocked(m)
 			}
 			if hr, ok := a.(historyRemover); ok {
 				_ = hr.RemoveHistory(id)
@@ -885,7 +876,7 @@ func (c *Core) warmup(r *http.Request) (any, error) {
 	if len(hosts) == 0 {
 		targets := body.Targets
 		if len(targets) == 0 {
-			targets = []string{"douyin", "hongguo"}
+			targets = []string{"youtube"}
 		}
 		for _, t := range targets {
 			if urls, ok := netproxy.DefaultWarmupTargets[strings.ToLower(strings.TrimSpace(t))]; ok {
@@ -905,65 +896,11 @@ func (c *Core) warmup(r *http.Request) (any, error) {
 }
 
 func (c *Core) getPreResolve(r *http.Request) (any, error) {
-	q := r.URL.Query()
-	src, ok := c.parseMode(q.Get("source"))
-	if !ok || (src != ModeDouyin && src != ModeHongguo) {
-		return nil, errBadRequest("仅支持 douyin 或 hongguo 预解析")
-	}
-	id := strings.TrimSpace(q.Get("id"))
-	epID := strings.TrimSpace(q.Get("episodeId"))
-	quality := strings.TrimSpace(q.Get("quality"))
-	if c.preResolve == nil {
-		return map[string]any{"cached": false}, nil
-	}
-	for _, key := range []string{
-		preResolveKey(src, id, epID, quality),
-		preResolveKey(src, id, epID, ""),
-	} {
-		if entry, hit := c.preResolve.Get(key); hit {
-			return entry, nil
-		}
-	}
 	return map[string]any{"cached": false}, nil
 }
 
 func (c *Core) postPreResolve(r *http.Request) (any, error) {
-	var req PreResolveRequest
-	if err := decodeBody(r, &req); err != nil {
-		return nil, err
-	}
-	if req.Source != ModeDouyin && req.Source != ModeHongguo {
-		return nil, errBadRequest("仅支持 douyin 或 hongguo 预解析")
-	}
-	key := preResolveKey(req.Source, req.ID, req.EpisodeID, req.Quality)
-	if c.preResolve != nil {
-		if hit, ok := c.preResolve.Get(key); ok {
-			return hit, nil
-		}
-	}
-	a, err := c.modeLocked(req.Source)
-	if err != nil {
-		return nil, err
-	}
-	var entry PreResolveEntry
-	switch m := a.(type) {
-	case *dyMode:
-		entry, err = m.PreResolve(r.Context(), req)
-	case *hongguoMode:
-		entry, err = m.PreResolve(r.Context(), req)
-	default:
-		return nil, ErrUnsupported("当前模式不支持预解析")
-	}
-	if err != nil {
-		return nil, err
-	}
-	if c.preResolve != nil {
-		entry = c.preResolve.Put(key, entry)
-		if entry.EpisodeID != "" && entry.EpisodeID != req.EpisodeID {
-			c.preResolve.Put(preResolveKey(req.Source, req.ID, entry.EpisodeID, req.Quality), entry)
-		}
-	}
-	return entry, nil
+	return nil, ErrUnsupported("当前核心仅保留 YouTube，预解析由原生 Provider 处理")
 }
 
 func (c *Core) youtube() (*ytMode, error) {

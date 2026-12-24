@@ -42,12 +42,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.source.MergingMediaSource
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import blbl.cat3399.aerial.glass.GlassIcon
@@ -61,7 +57,7 @@ import kotlinx.coroutines.launch
  * myDV-style immersive 9:16 vertical feed player for Douyin Home tab.
  *
  * Strictly enforces:
- * - Single ExoPlayer instance reused across all feed switches (short-video LoadControl 8s/20s/600ms/1500ms)
+ * - Single ExoPlayer instance reused across all feed switches (short-video LoadControl 6s/14s/400ms/1000ms low-power, 8s/20s/400ms/1200ms default)
  * - `closePlay(oldSessionId)` + monotonic `switchToken` before every switch
  * - Metadata-only prefetch when <= 3 items remain in queue
  * - Zero GPU realtime blur (tiny static cover ambient backdrop)
@@ -134,11 +130,19 @@ fun OmniDouyinFeedPlayer(
         toastMsg = msg
     }
 
-    val exoPlayer = remember(context) {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(8_000, 20_000, 400, 1_200)
-            .setBackBuffer(6_000, false)
-            .build()
+    val perfProfile = rememberOmniPerformanceProfile()
+    val exoPlayer = remember(context, perfProfile.isLowPowerTier) {
+        val loadControl = if (perfProfile.isLowPowerTier) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(6_000, 14_000, 400, 1_000)
+                .setBackBuffer(3_000, false)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(8_000, 20_000, 400, 1_200)
+                .setBackBuffer(6_000, false)
+                .build()
+        }
         ExoPlayer.Builder(context.applicationContext)
             .setLoadControl(loadControl)
             .setAudioAttributes(
@@ -237,28 +241,7 @@ fun OmniDouyinFeedPlayer(
                         streamError = "未取得可播放串流位址"
                         return@onSuccess
                     }
-                    val httpFactory = DefaultHttpDataSource.Factory()
-                        .setAllowCrossProtocolRedirects(true)
-                        .apply {
-                            if (session.headers.isNotEmpty()) {
-                                setDefaultRequestProperties(session.headers)
-                            }
-                        }
-                    val isHls = session.streamType.equals("hls", ignoreCase = true) ||
-                        session.streamUrl.contains(".m3u8", ignoreCase = true)
-                    val videoUri = Uri.parse(session.streamUrl)
-                    val vSrc = if (isHls) {
-                        HlsMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(videoUri))
-                    } else {
-                        ProgressiveMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(videoUri))
-                    }
-                    val mediaSource = if (session.audioUrl.isNotBlank()) {
-                        val aSrc = ProgressiveMediaSource.Factory(httpFactory)
-                            .createMediaSource(MediaItem.fromUri(Uri.parse(session.audioUrl)))
-                        MergingMediaSource(true, vSrc, aSrc)
-                    } else {
-                        vSrc
-                    }
+                    val mediaSource = OmniMediaSourceFactory.create(session)
                     exoPlayer.setMediaSource(mediaSource)
                     exoPlayer.prepare()
                     exoPlayer.playWhenReady = true

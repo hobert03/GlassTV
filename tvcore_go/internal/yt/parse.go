@@ -528,15 +528,24 @@ func parseLockupViewModel(m map[string]any) (Video, bool) {
 		return Video{}, false
 	}
 	md := asMap(getPath(m, "metadata", "lockupMetadataViewModel"))
+	if md == nil {
+		md = asMap(m["metadata"])
+	}
 	title := textOf(getPath(md, "title"))
 	if title == "" {
 		return Video{}, false
 	}
 	v.Title = title
 	image := m["contentImage"]
+	if image == nil {
+		image = m["image"]
+	}
 	thumb := getPath(image, "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel")
 	if thumb == nil {
 		thumb = getPath(image, "thumbnailViewModel")
+	}
+	if thumb == nil {
+		thumb = image
 	}
 	v.Cover = normalizeThumb(v.ID, bestThumbnail(thumb))
 	for _, tb := range findAll(image, "thumbnailBadgeViewModel") {

@@ -128,11 +128,11 @@ private enum class MainTab(val labelRes: Int, val icon: GlassIcon) {
     Settings(R.string.nav_settings, GlassIcon.Settings),
 }
 
-private enum class OmniPlatform(val id: String, val label: String) {
-    Bili("bili", "B 站"),
-    YouTube("youtube", "YouTube"),
-    Douyin("douyin", "抖音"),
-    Hongguo("hongguo", "紅果"),
+private enum class OmniPlatform(val id: String, val label: String, val prefKey: String) {
+    Bili("bili", "B 站", AerialPrefs.PLATFORM_BILIBILI),
+    YouTube("youtube", "YouTube", AerialPrefs.PLATFORM_YOUTUBE),
+    Douyin("douyin", "抖音", AerialPrefs.PLATFORM_DOUYIN),
+    Hongguo("hongguo", "紅果", AerialPrefs.PLATFORM_HONGGUO),
 }
 
 data class PendingUpSpace(val mid: Long, val name: String, val face: String? = null)
@@ -366,10 +366,23 @@ private fun AerialMainRoot(
         GlassPalette.applyTheme(syncedStyle, syncedMode, systemDark)
     }
     var activeTab by remember { mutableStateOf(MainTab.Home) }
-    var activePlatform by remember { mutableStateOf(OmniPlatform.Bili) }
-    // Never persisted: every cold start / re-entry in OMNI_CORE opens the Liquid Glass platform picker.
-    // BILI_ONLY always skips the picker completely.
-    var showPlatformPicker by remember { mutableStateOf(lockedCoreMode == CoreMode.OMNI_CORE) }
+    var enabledPlatforms by remember { mutableStateOf(AerialPrefs.getEnabledPlatforms(context)) }
+    val enabledOmniPlatforms = remember(enabledPlatforms) {
+        OmniPlatform.entries.filter { it.prefKey in enabledPlatforms }
+            .ifEmpty { listOf(OmniPlatform.Bili) }
+    }
+    var activePlatform by remember {
+        val lastPref = AerialPrefs.getLastActivePlatform(context)
+        val initial = OmniPlatform.entries.firstOrNull { it.prefKey == lastPref && it.prefKey in enabledPlatforms }
+            ?: OmniPlatform.entries.firstOrNull { it.prefKey in enabledPlatforms }
+            ?: OmniPlatform.Bili
+        mutableStateOf(initial)
+    }
+    val showPlatformSwitcher = enabledOmniPlatforms.size > 1
+    // Only show the platform picker on cold start when multiple platforms are enabled.
+    var showPlatformPicker by remember {
+        mutableStateOf(lockedCoreMode == CoreMode.OMNI_CORE && enabledOmniPlatforms.size > 1)
+    }
     var omniLoginTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var omniReady by remember { mutableStateOf(false) }
     var omniStarting by remember { mutableStateOf(false) }
@@ -417,30 +430,36 @@ private fun AerialMainRoot(
         }
     }
 
-    LaunchedEffect(lockedCoreMode, showPlatformPicker, omniReady) {
-        if (lockedCoreMode == CoreMode.OMNI_CORE && (showPlatformPicker || omniReady) && OmniCoreManager.isLoaded()) {
+    LaunchedEffect(lockedCoreMode, showPlatformPicker, omniReady, enabledPlatforms) {
+        if (lockedCoreMode == null) return@LaunchedEffect
+        val nativeTargets = buildList {
+            if (AerialPrefs.PLATFORM_DOUYIN in enabledPlatforms) add("douyin")
+            if (AerialPrefs.PLATFORM_HONGGUO in enabledPlatforms) add("hongguo")
+        }
+        if (nativeTargets.isNotEmpty()) {
             withContext(Dispatchers.IO) {
-                runCatching { OmniCoreClient(context).warmup(listOf("douyin", "hongguo")) }
+                runCatching { OmniCoreClient(context).warmup(nativeTargets) }
             }
         }
     }
 
-    LaunchedEffect(lockedCoreMode, omniReady, omniAuthTick) {
-        if (lockedCoreMode != CoreMode.OMNI_CORE || !omniReady) return@LaunchedEffect
+    LaunchedEffect(lockedCoreMode, omniReady, omniAuthTick, enabledPlatforms) {
+        if (AerialPrefs.PLATFORM_YOUTUBE !in enabledPlatforms || !omniReady) return@LaunchedEffect
         val st = withContext(Dispatchers.IO) {
             runCatching { OmniCoreClient(context).getAuthStatus()["youtube"] }.getOrNull()
         }
         if (st != null) ytAuthStatus = st
     }
 
-    LaunchedEffect(lockedCoreMode, activePlatform, showPlatformPicker) {
-        if (lockedCoreMode != CoreMode.OMNI_CORE || showPlatformPicker || activePlatform == OmniPlatform.Bili) {
+    // Strict on-demand Go Core startup: ONLY start libmydouyin_core.so and WebView when YouTube is active & enabled.
+    // Douyin (MyDvProvider) and Hongguo (GuoDuoProvider) are native and require ZERO Go Core memory.
+    LaunchedEffect(lockedCoreMode, activePlatform, showPlatformPicker, enabledPlatforms) {
+        if (lockedCoreMode == null || showPlatformPicker) return@LaunchedEffect
+        if (activePlatform != OmniPlatform.YouTube || AerialPrefs.PLATFORM_YOUTUBE !in enabledPlatforms) {
             return@LaunchedEffect
         }
         if (omniReady) {
-            if (activePlatform == OmniPlatform.YouTube) {
-                OmniCoreManager.ensureWebViewBridge(context)
-            }
+            OmniCoreManager.ensureWebViewBridge(context)
             return@LaunchedEffect
         }
         omniStarting = true
@@ -449,15 +468,10 @@ private fun AerialMainRoot(
         if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
             omniReady = true
             omniError = null
-            if (activePlatform == OmniPlatform.YouTube) {
-                OmniCoreManager.ensureWebViewBridge(context)
-            }
-            withContext(Dispatchers.IO) {
-                runCatching { OmniCoreClient(context).warmup(listOf("douyin", "hongguo")) }
-            }
+            OmniCoreManager.ensureWebViewBridge(context)
         } else {
             omniReady = false
-            omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
+            omniError = cfg?.error?.ifBlank { "YouTube 核心啟動失敗" } ?: "YouTube 核心未啟用"
         }
         omniStarting = false
     }
@@ -520,30 +534,37 @@ private fun AerialMainRoot(
             CoreLockOnboarding(
                 onLocked = { mode ->
                     lockedCoreMode = mode
-                    showPlatformPicker = (mode == CoreMode.OMNI_CORE)
+                    enabledPlatforms = AerialPrefs.getEnabledPlatforms(context)
+                    val first = OmniPlatform.entries.firstOrNull { it.prefKey in enabledPlatforms } ?: OmniPlatform.Bili
+                    activePlatform = first
+                    AerialPrefs.setLastActivePlatform(context, first.prefKey)
+                    showPlatformPicker = (mode == CoreMode.OMNI_CORE && enabledPlatforms.size > 1)
                 },
             )
             return@CompositionLocalProvider
         }
-        // Deferred mounting: in OMNI_CORE picker state, do NOT compose HomeFeedPage or start any core.
-        if (lockedCoreMode == CoreMode.OMNI_CORE && showPlatformPicker) {
-            val pickerPlatforms = listOf(
+        // Deferred mounting: in picker state with multiple enabled platforms, do NOT compose HomeFeedPage or start any core.
+        if (showPlatformPicker && showPlatformSwitcher) {
+            val allPickerPlatforms = listOf(
                 OmniPickerPlatform("bili", stringResource(R.string.platform_bili), "B", GlassPalette.BiliPink, stringResource(R.string.platform_picker_tag_native)),
                 OmniPickerPlatform("youtube", stringResource(R.string.platform_youtube), "Y", Color(0xFFFF0033), stringResource(R.string.platform_picker_tag_omni)),
                 OmniPickerPlatform("douyin", stringResource(R.string.platform_douyin), "抖", Color(0xFFFE2C55), stringResource(R.string.platform_picker_tag_vertical)),
                 OmniPickerPlatform("hongguo", stringResource(R.string.platform_hongguo), "紅", Color(0xFFFF4D4F), stringResource(R.string.platform_picker_tag_drama)),
             )
+            val pickerPlatforms = allPickerPlatforms.filter { p ->
+                AerialPrefs.normalizePlatformId(p.id) in enabledPlatforms
+            }
             OmniPlatformPicker(
                 platforms = pickerPlatforms,
                 onSelectPlatform = { id ->
                     val target = OmniPlatform.entries.firstOrNull { it.id == id } ?: OmniPlatform.Bili
                     activePlatform = target
+                    AerialPrefs.setLastActivePlatform(context, target.prefKey)
                     activeTab = MainTab.Home
                     showPlatformPicker = false
                     ImageCacheCleaner.checkAndCleanIfNeededAsync(context)
                 },
                 onOpenSettings = {
-                    activePlatform = OmniPlatform.Bili
                     activeTab = MainTab.Settings
                     showPlatformPicker = false
                 },
@@ -602,25 +623,12 @@ private fun AerialMainRoot(
                                 label = "tabCrossfade",
                             ) { tab ->
                                 when (tab) {
-                                    MainTab.Home -> if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform == OmniPlatform.Douyin) {
+                                    MainTab.Home -> if (activePlatform == OmniPlatform.Douyin) {
                                         OmniDouyinFeedPlayer(
-                                            omniReady = omniReady,
-                                            omniStarting = omniStarting,
-                                            omniError = omniError,
-                                            onRetryOmni = {
-                                                omniError = null
-                                                omniReady = false
-                                                omniStarting = true
-                                                updateScope.launch {
-                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
-                                                    if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
-                                                        omniReady = true
-                                                    } else {
-                                                        omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
-                                                    }
-                                                    omniStarting = false
-                                                }
-                                            },
+                                            omniReady = true,
+                                            omniStarting = false,
+                                            omniError = null,
+                                            onRetryOmni = {},
                                             onExitToNavRail = { runCatching { navRailFocusRequester.requestFocus() } },
                                             onOpenChannel = { authorId, authorName ->
                                                 onOpenOmniChannel(
@@ -633,27 +641,32 @@ private fun AerialMainRoot(
                                             },
                                         )
                                     } else {
+                                        val effectiveHomeOmniReady = if (activePlatform == OmniPlatform.YouTube) omniReady else true
+                                        val effectiveHomeOmniStarting = if (activePlatform == OmniPlatform.YouTube) omniStarting else false
+                                        val effectiveHomeOmniError = if (activePlatform == OmniPlatform.YouTube) omniError else null
                                         HomeFeedPage(
                                             onPlayVideo = onPlayVideo,
                                             onCoverFocused = { focusedCover = it },
-                                            activePlatformId = if (lockedCoreMode == CoreMode.OMNI_CORE) activePlatform.id else "bili",
+                                            activePlatformId = activePlatform.id,
                                             // Top platform switcher bar intentionally removed in v1.1; switch via sidebar avatar or My page
                                             omniPlatforms = emptyList(),
-                                            omniReady = omniReady,
-                                            omniStarting = omniStarting,
-                                            omniError = omniError,
+                                            omniReady = effectiveHomeOmniReady,
+                                            omniStarting = effectiveHomeOmniStarting,
+                                            omniError = effectiveHomeOmniError,
                                             onRetryOmni = {
-                                                omniError = null
-                                                omniReady = false
-                                                omniStarting = true
-                                                updateScope.launch {
-                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
-                                                    if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
-                                                        omniReady = true
-                                                    } else {
-                                                        omniError = cfg?.error?.ifBlank { "聚合核心啟動失敗" } ?: "聚合核心未啟用"
+                                                if (activePlatform == OmniPlatform.YouTube) {
+                                                    omniError = null
+                                                    omniReady = false
+                                                    omniStarting = true
+                                                    updateScope.launch {
+                                                        val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                        if (cfg != null && cfg.error.isBlank() && cfg.apiBaseUrl.isNotBlank()) {
+                                                            omniReady = true
+                                                        } else {
+                                                            omniError = cfg?.error?.ifBlank { "YouTube 核心啟動失敗" } ?: "YouTube 核心未啟用"
+                                                        }
+                                                        omniStarting = false
                                                     }
-                                                    omniStarting = false
                                                 }
                                             },
                                             onPlayOmniVideo = onPlayOmniVideo,
@@ -704,11 +717,12 @@ private fun AerialMainRoot(
                                         leftExitRequester = navRailFocusRequester,
                                     )
                                     MainTab.Live -> LiveFeedPage(onPlayLive = onPlayLive, onCoverFocused = { focusedCover = it })
-                                    MainTab.Search -> if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili) {
+                                    MainTab.Search -> if (activePlatform != OmniPlatform.Bili) {
+                                        val effectiveSearchReady = if (activePlatform == OmniPlatform.YouTube) omniReady else true
                                         OmniSearchPage(
                                             platformId = activePlatform.id,
                                             platformLabel = activePlatform.label,
-                                            omniReady = omniReady,
+                                            omniReady = effectiveSearchReady,
                                             onPlayOmniVideo = onPlayOmniVideo,
                                             onCoverFocused = { focusedCover = it },
                                         )
@@ -720,22 +734,24 @@ private fun AerialMainRoot(
                                             onCoverFocused = { focusedCover = it },
                                         )
                                     }
-                                    MainTab.My -> if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili) {
+                                    MainTab.My -> if (activePlatform != OmniPlatform.Bili) {
                                         OmniMinePage(
                                             platformId = activePlatform.id,
                                             platformLabel = activePlatform.label,
                                             onOpenLogin = { omniLoginTarget = activePlatform.id to activePlatform.label },
-                                            onOpenPlatformPicker = { showPlatformPicker = true },
+                                            onOpenPlatformPicker = { if (showPlatformSwitcher) showPlatformPicker = true },
                                             onPlayOmniVideo = onPlayOmniVideo,
                                             onCoverFocused = { focusedCover = it },
                                             onAuthChanged = {
                                                 omniAuthTick += 1
-                                                omniReady = false
-                                                omniStarting = true
-                                                updateScope.launch {
-                                                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
-                                                    omniReady = cfg != null && cfg.error.isBlank()
-                                                    omniStarting = false
+                                                if (activePlatform == OmniPlatform.YouTube) {
+                                                    omniReady = false
+                                                    omniStarting = true
+                                                    updateScope.launch {
+                                                        val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                                                        omniReady = cfg != null && cfg.error.isBlank()
+                                                        omniStarting = false
+                                                    }
                                                 }
                                             },
                                         )
@@ -771,9 +787,21 @@ private fun AerialMainRoot(
                                         },
                                         onOpenLogin = onOpenLogin,
                                         onLogout = onLogout,
-                                        isOmniCore = lockedCoreMode == CoreMode.OMNI_CORE,
+                                        isOmniCore = showPlatformSwitcher,
+                                        enabledPlatforms = enabledPlatforms,
+                                        onEnabledPlatformsChanged = { next ->
+                                            enabledPlatforms = next
+                                            if (AerialPrefs.PLATFORM_YOUTUBE !in next) {
+                                                OmniCoreManager.releaseWebViewBridge()
+                                            }
+                                            if (activePlatform.prefKey !in next) {
+                                                val fallback = OmniPlatform.entries.firstOrNull { it.prefKey in next } ?: OmniPlatform.Bili
+                                                activePlatform = fallback
+                                                AerialPrefs.setLastActivePlatform(context, fallback.prefKey)
+                                            }
+                                        },
                                         onOmniAuthChanged = {
-                                            if (lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili) {
+                                            if (activePlatform == OmniPlatform.YouTube && AerialPrefs.PLATFORM_YOUTUBE in enabledPlatforms) {
                                                 omniReady = false
                                                 omniStarting = true
                                                 updateScope.launch {
@@ -813,7 +841,7 @@ private fun AerialMainRoot(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
                                     // Brand / Account Avatar Pill at top of floating island
-                                    val isExternalPlatform = lockedCoreMode == CoreMode.OMNI_CORE && activePlatform != OmniPlatform.Bili
+                                    val isExternalPlatform = activePlatform != OmniPlatform.Bili
                                     val badgeColor = when {
                                         !isExternalPlatform -> GlassPalette.BiliPink
                                         activePlatform == OmniPlatform.YouTube -> Color(0xFFFF0033)
@@ -828,7 +856,7 @@ private fun AerialMainRoot(
                                             .clip(CircleShape)
                                             .background(if (badgeFocused) Color.White else badgeColor.copy(alpha = 0.22f))
                                             .then(
-                                                if (lockedCoreMode == CoreMode.OMNI_CORE) {
+                                                if (showPlatformSwitcher) {
                                                     Modifier.tvInteractive(badgeInteraction, onClick = { showPlatformPicker = true })
                                                 } else {
                                                     Modifier
@@ -1184,7 +1212,7 @@ private fun AerialMainRoot(
                 onDismiss = { omniLoginTarget = null },
                 onSuccess = {
                     omniLoginTarget = null
-                    if (activePlatform != OmniPlatform.Bili) {
+                    if (activePlatform == OmniPlatform.YouTube) {
                         omniReady = false
                         omniStarting = true
                         updateScope.launch {

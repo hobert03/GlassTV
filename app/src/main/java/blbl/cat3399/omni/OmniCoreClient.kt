@@ -1,6 +1,10 @@
 package blbl.cat3399.omni
 
 import android.content.Context
+import blbl.cat3399.aerial.ui.AerialPrefs
+import blbl.cat3399.omni.provider.GuoDuoProvider
+import blbl.cat3399.omni.provider.MyDvProvider
+import blbl.cat3399.omni.provider.OmniNativeProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -23,6 +27,40 @@ class OmniCoreClient(
 ) {
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val BADGE_DIGITS_REGEX = Regex("(\\d+)")
+
+        @Volatile
+        private var sharedGuoDuoProvider: GuoDuoProvider? = null
+
+        @Volatile
+        private var sharedMyDvProvider: MyDvProvider? = null
+
+        private fun getOrCreateGuoDuoProvider(context: Context, httpClient: OkHttpClient): GuoDuoProvider {
+            sharedGuoDuoProvider?.let { return it }
+            return synchronized(this) {
+                sharedGuoDuoProvider ?: GuoDuoProvider(context.applicationContext, httpClient).also {
+                    sharedGuoDuoProvider = it
+                }
+            }
+        }
+
+        private fun getOrCreateMyDvProvider(context: Context, httpClient: OkHttpClient): MyDvProvider {
+            sharedMyDvProvider?.let { return it }
+            return synchronized(this) {
+                sharedMyDvProvider ?: MyDvProvider(context.applicationContext, httpClient).also {
+                    sharedMyDvProvider = it
+                }
+            }
+        }
+
+        /**
+         * Forwards system memory trim signals only to already-initialized native providers.
+         * Never lazily instantiates a provider or touches Go Core.
+         */
+        fun trimMemory(level: Int) {
+            sharedGuoDuoProvider?.trimMemory(level)
+            sharedMyDvProvider?.trimMemory(level)
+        }
 
         // Single shared OkHttpClient & connection pool across all screens and switches
         val SHARED_HTTP_CLIENT: OkHttpClient by lazy {
@@ -45,6 +83,26 @@ class OmniCoreClient(
                 fmt.parse(cleaned)?.time ?: 0L
             }.getOrDefault(0L)
         }
+    }
+
+    private val guoDuoProvider: GuoDuoProvider by lazy {
+        getOrCreateGuoDuoProvider(context.applicationContext, httpClient)
+    }
+
+    private val myDvProvider: MyDvProvider by lazy {
+        getOrCreateMyDvProvider(context.applicationContext, httpClient)
+    }
+
+    private fun isHongguo(mode: String): Boolean =
+        mode.equals(GuoDuoProvider.MODE, ignoreCase = true)
+
+    private fun isDouyin(mode: String): Boolean =
+        mode.equals(MyDvProvider.MODE, ignoreCase = true)
+
+    private fun providerFor(mode: String): OmniNativeProvider? = when {
+        isHongguo(mode) -> guoDuoProvider
+        isDouyin(mode) -> myDvProvider
+        else -> null
     }
 
     suspend fun health(): Boolean = withContext(Dispatchers.IO) {
@@ -73,19 +131,23 @@ class OmniCoreClient(
     }
 
     suspend fun getChannels(mode: String): List<OmniChannel> = withContext(Dispatchers.IO) {
-        val json = getJson("/api/v1/modes/${encode(mode)}/channels")
-        val arr = json.optJSONArray("channels") ?: return@withContext emptyList()
-        buildList(arr.length()) {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                add(
-                    OmniChannel(
-                        id = obj.optString("id", ""),
-                        name = obj.optString("title", obj.optString("name", "")),
-                    ),
-                )
+        val langTag = AerialPrefs.getAppLanguage(context)
+        val raw = providerFor(mode)?.getChannels() ?: run {
+            val json = getJson("/api/v1/modes/${encode(mode)}/channels")
+            val arr = json.optJSONArray("channels") ?: return@withContext emptyList()
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    add(
+                        OmniChannel(
+                            id = obj.optString("id", ""),
+                            name = obj.optString("title", obj.optString("name", "")),
+                        ),
+                    )
+                }
             }
         }
+        OmniChannelLocalizer.localizeAll(raw, langTag)
     }
 
     suspend fun getFeed(
@@ -93,6 +155,9 @@ class OmniCoreClient(
         channelId: String = "",
         cursor: String = "",
     ): Pair<List<OmniMediaItem>, String> = withContext(Dispatchers.IO) {
+        providerFor(mode)?.let {
+            return@withContext it.getFeed(channelId = channelId, cursor = cursor)
+        }
         val path = buildString {
             append("/api/v1/modes/").append(encode(mode)).append("/feed")
             val params = buildList {
@@ -120,6 +185,9 @@ class OmniCoreClient(
         query: String,
         cursor: String = "",
     ): Pair<List<OmniMediaItem>, String> = withContext(Dispatchers.IO) {
+        providerFor(mode)?.let {
+            return@withContext it.search(query = query, cursor = cursor)
+        }
         val path = buildString {
             append("/api/v1/search?q=").append(encode(query))
             if (mode.isNotBlank()) append("&mode=").append(encode(mode))
@@ -143,13 +211,24 @@ class OmniCoreClient(
     suspend fun play(
         mode: String,
         mediaId: String,
+        episodeId: String = "",
         quality: String = "",
         audioTrack: String = "",
         playlistId: String = "",
     ): OmniPlaySession = withContext(Dispatchers.IO) {
+        providerFor(mode)?.let {
+            return@withContext it.play(
+                mediaId = mediaId,
+                episodeId = episodeId,
+                quality = quality,
+                audioTrack = audioTrack,
+                playlistId = playlistId,
+            )
+        }
         val body = JSONObject().apply {
             put("source", mode)
             put("id", mediaId)
+            if (episodeId.isNotBlank()) put("episodeId", episodeId)
             if (quality.isNotBlank()) put("quality", quality)
             if (audioTrack.isNotBlank()) put("audioTrack", audioTrack)
             if (playlistId.isNotBlank()) put("playlistId", playlistId)
@@ -272,6 +351,14 @@ class OmniCoreClient(
 
     suspend fun closePlay(sessionId: String) = withContext(Dispatchers.IO) {
         if (sessionId.isBlank()) return@withContext
+        if (sessionId.startsWith("hg:")) {
+            guoDuoProvider.closePlay(sessionId)
+            return@withContext
+        }
+        if (sessionId.startsWith("dy:")) {
+            myDvProvider.closePlay(sessionId)
+            return@withContext
+        }
         val cfg = requireConfig()
         val req = Request.Builder()
             .url("${cfg.apiBaseUrl}/api/v1/play/${encode(sessionId)}")
@@ -286,6 +373,9 @@ class OmniCoreClient(
         mediaId: String,
         cursor: String = "",
     ): Pair<List<OmniComment>, String> = withContext(Dispatchers.IO) {
+        providerFor(mode)?.let {
+            return@withContext it.getComments(mediaId = mediaId, cursor = cursor)
+        }
         val path = buildString {
             append("/api/v1/modes/").append(encode(mode))
             append("/comments?id=").append(encode(mediaId))
@@ -311,37 +401,74 @@ class OmniCoreClient(
     }
 
     suspend fun getAuthStatus(): Map<String, OmniAuthStatus> = withContext(Dispatchers.IO) {
-        val json = getJson("/api/v1/auth/status")
-        val modesObj = json.optJSONObject("modes") ?: return@withContext emptyMap()
         val out = linkedMapOf<String, OmniAuthStatus>()
-        val keys = modesObj.keys()
-        while (keys.hasNext()) {
-            val mode = keys.next()
-            val st = modesObj.optJSONObject(mode) ?: continue
-            out[mode] = OmniAuthStatus(
-                mode = mode,
-                signedIn = st.optBoolean("signedIn", false),
-                account = st.optString("account", ""),
-                canQr = st.optBoolean("canQr", false),
-                canImport = st.optBoolean("canImport", false),
-                accountName = st.optString("accountName", ""),
-                handle = st.optString("handle", ""),
-                avatarUrl = st.optString("avatarUrl", ""),
-                membershipTier = st.optString("membershipTier", "FREE").ifBlank { "FREE" },
-            )
+        if (OmniCoreManager.isLoaded()) {
+            runCatching {
+                val json = getJson("/api/v1/auth/status")
+                val modesObj = json.optJSONObject("modes")
+                if (modesObj != null) {
+                    val keys = modesObj.keys()
+                    while (keys.hasNext()) {
+                        val mode = keys.next()
+                        val st = modesObj.optJSONObject(mode) ?: continue
+                        out[mode] = OmniAuthStatus(
+                            mode = mode,
+                            signedIn = st.optBoolean("signedIn", false),
+                            account = st.optString("account", ""),
+                            canQr = st.optBoolean("canQr", false),
+                            canImport = st.optBoolean("canImport", false),
+                            accountName = st.optString("accountName", ""),
+                            handle = st.optString("handle", ""),
+                            avatarUrl = st.optString("avatarUrl", ""),
+                            membershipTier = st.optString("membershipTier", "FREE").ifBlank { "FREE" },
+                        )
+                    }
+                }
+            }
+        }
+        runCatching { guoDuoProvider.getAuthStatus() }.getOrNull()?.let { hgStatus ->
+            out[GuoDuoProvider.MODE] = hgStatus
+        }
+        runCatching { myDvProvider.getAuthStatus() }.getOrNull()?.let { dyStatus ->
+            out[MyDvProvider.MODE] = dyStatus
         }
         out
     }
 
     suspend fun warmup(targets: List<String> = listOf("douyin", "hongguo")): Boolean = withContext(Dispatchers.IO) {
-        if (!OmniCoreManager.isLoaded()) return@withContext false
-        runCatching {
-            val arr = JSONArray()
-            targets.forEach { arr.put(it) }
-            val body = JSONObject().put("targets", arr)
-            val json = postJson("/api/warmup", body)
-            json.optBoolean("ok", true)
-        }.getOrDefault(false)
+        val hasHongguo = targets.any { isHongguo(it) }
+        val hasDouyin = targets.any { isDouyin(it) }
+        val otherTargets = targets.filterNot { isHongguo(it) || isDouyin(it) }
+
+        val hgOk = if (hasHongguo) {
+            runCatching { guoDuoProvider.warmup() }.getOrDefault(false)
+        } else {
+            false
+        }
+        val dyOk = if (hasDouyin) {
+            runCatching { myDvProvider.warmup() }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val otherOk = if (otherTargets.isNotEmpty() && OmniCoreManager.isLoaded()) {
+            runCatching {
+                val arr = JSONArray()
+                otherTargets.forEach { arr.put(it) }
+                val body = JSONObject().put("targets", arr)
+                val json = postJson("/api/warmup", body)
+                json.optBoolean("ok", true)
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val nativeRequested = hasHongguo || hasDouyin
+        when {
+            nativeRequested && otherTargets.isEmpty() -> (if (hasHongguo) hgOk else true) && (if (hasDouyin) dyOk else true)
+            !nativeRequested -> otherOk
+            else -> hgOk || dyOk || otherOk
+        }
     }
 
     suspend fun preResolve(
@@ -350,37 +477,7 @@ class OmniCoreClient(
         episodeId: String = "",
         quality: String = "",
     ): OmniPreResolveResult? = withContext(Dispatchers.IO) {
-        if (source != "douyin" && source != "hongguo") return@withContext null
-        if (id.isBlank()) return@withContext null
-        runCatching {
-            val body = JSONObject().apply {
-                put("source", source)
-                put("id", id)
-                if (episodeId.isNotBlank()) put("episodeId", episodeId)
-                if (quality.isNotBlank()) put("quality", quality)
-            }
-            val json = postJson("/api/preresolve", body)
-            val headersObj = json.optJSONObject("headers")
-            val headers = buildMap {
-                if (headersObj != null) {
-                    val keys = headersObj.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        put(k, headersObj.optString(k, ""))
-                    }
-                }
-            }
-            OmniPreResolveResult(
-                cached = json.optBoolean("cached", false),
-                source = json.optString("source", source),
-                id = json.optString("id", id),
-                episodeId = json.optString("episodeId", episodeId),
-                streamUrl = json.optString("streamUrl", ""),
-                streamType = json.optString("streamType", ""),
-                audioUrl = json.optString("audioUrl", ""),
-                headers = headers,
-            )
-        }.getOrNull()
+        return@withContext providerFor(source)?.preResolve(id = id, episodeId = episodeId, quality = quality)
     }
 
     suspend fun getYouTubeLibrary(
@@ -433,6 +530,7 @@ class OmniCoreClient(
     }
 
     suspend fun startQrLogin(mode: String): OmniQrSession = withContext(Dispatchers.IO) {
+        if (isHongguo(mode)) return@withContext guoDuoProvider.startQrLogin()
         val json = postJson("/api/v1/auth/${encode(mode)}/qr/start", JSONObject())
         OmniQrSession(
             sessionId = json.optString("sessionId", ""),
@@ -446,6 +544,7 @@ class OmniCoreClient(
     }
 
     suspend fun pollQrLogin(mode: String, sessionId: String): OmniQrPollResult = withContext(Dispatchers.IO) {
+        if (isHongguo(mode)) return@withContext guoDuoProvider.pollQrLogin(sessionId = sessionId)
         val json = getJson("/api/v1/auth/${encode(mode)}/qr/poll?sessionId=${encode(sessionId)}")
         OmniQrPollResult(
             status = json.optString("status", "waiting"),
@@ -457,6 +556,9 @@ class OmniCoreClient(
     }
 
     suspend fun importAuthCookies(mode: String, rawJson: String): OmniAuthStatus = withContext(Dispatchers.IO) {
+        if (isDouyin(mode)) {
+            return@withContext myDvProvider.importAuthCookies(rawJson)
+        }
         val cfg = requireConfig()
         val req = Request.Builder()
             .url("${cfg.apiBaseUrl}/api/v1/auth/${encode(mode)}/import")
@@ -474,6 +576,10 @@ class OmniCoreClient(
     }
 
     suspend fun logout(mode: String) = withContext(Dispatchers.IO) {
+        providerFor(mode)?.let {
+            val ok = it.logout()
+            return@withContext JSONObject().put("ok", ok)
+        }
         postJson("/api/v1/auth/${encode(mode)}/logout", JSONObject())
     }
 
@@ -530,28 +636,91 @@ class OmniCoreClient(
         cursor: String = "",
     ): Pair<List<OmniMediaItem>, String> = withContext(Dispatchers.IO) {
         if (authorId.isBlank()) throw IOException("缺少頻道 ID")
+        providerFor(mode)?.let {
+            return@withContext it.getAuthorFeed(authorId = authorId, cursor = cursor)
+        }
         getFeed(mode = mode, channelId = "author:$authorId", cursor = cursor)
     }
 
     suspend fun getHubHistory(limit: Int = 60): List<OmniMediaItem> = withContext(Dispatchers.IO) {
-        val json = getJson("/api/v1/hub/history?limit=$limit")
-        val arr = json.optJSONArray("items") ?: return@withContext emptyList()
-        parseMediaItems(arr, "")
+        if (limit <= 0) return@withContext emptyList()
+        val merged = mutableListOf<OmniMediaItem>()
+        runCatching {
+            merged.addAll(OmniHistoryStore.listWatch(context, MyDvProvider.MODE))
+        }
+        runCatching {
+            merged.addAll(guoDuoProvider.getHongguoTrack("history"))
+        }
+        if (AerialPrefs.isYouTubeEnabled(context) && OmniCoreManager.isLoaded()) {
+            runCatching {
+                val json = getJson("/api/v1/hub/history?limit=$limit")
+                json.optJSONArray("items")?.let { arr ->
+                    merged.addAll(parseMediaItems(arr, "youtube"))
+                }
+            }
+        }
+        merged
+            .sortedByDescending { it.watchedAtMs }
+            .distinctBy { it.stableKey() }
+            .take(limit)
     }
 
     suspend fun deleteHubHistory(mode: String = "") = withContext(Dispatchers.IO) {
-        val cfg = requireConfig()
-        val url = if (mode.isBlank()) {
-            "${cfg.apiBaseUrl}/api/v1/hub/history"
-        } else {
-            "${cfg.apiBaseUrl}/api/v1/hub/history?source=${encode(mode)}"
+        val normalized = mode.trim().lowercase(Locale.US)
+        suspend fun clearHongguo() {
+            OmniHistoryStore.clearWatch(context, GuoDuoProvider.MODE)
+            runCatching {
+                val items = guoDuoProvider.getHongguoTrack("history")
+                items.forEach { item ->
+                    val seriesId = item.authorId.ifBlank { item.id }
+                    if (seriesId.isNotBlank()) {
+                        runCatching { guoDuoProvider.deleteHistory(seriesId) }
+                    }
+                }
+            }
         }
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${cfg.token}")
-            .delete()
-            .build()
-        httpClient.newCall(req).execute().close()
+        fun clearYouTube() {
+            if (!AerialPrefs.isYouTubeEnabled(context) || !OmniCoreManager.isLoaded()) return
+            runCatching {
+                val cfg = requireConfig()
+                val req = Request.Builder()
+                    .url("${cfg.apiBaseUrl}/api/v1/hub/history?source=youtube")
+                    .header("Authorization", "Bearer ${cfg.token}")
+                    .delete()
+                    .build()
+                httpClient.newCall(req).execute().close()
+            }
+        }
+        when (normalized) {
+            MyDvProvider.MODE -> OmniHistoryStore.clearWatch(context, MyDvProvider.MODE)
+            GuoDuoProvider.MODE -> clearHongguo()
+            "youtube" -> clearYouTube()
+            "" -> {
+                val enabled = AerialPrefs.getEnabledPlatforms(context)
+                if (AerialPrefs.PLATFORM_DOUYIN in enabled) {
+                    OmniHistoryStore.clearWatch(context, MyDvProvider.MODE)
+                }
+                if (AerialPrefs.PLATFORM_HONGGUO in enabled) {
+                    clearHongguo()
+                }
+                if (AerialPrefs.PLATFORM_YOUTUBE in enabled) {
+                    clearYouTube()
+                }
+            }
+            else -> {
+                if (AerialPrefs.isYouTubeEnabled(context) && OmniCoreManager.isLoaded()) {
+                    runCatching {
+                        val cfg = requireConfig()
+                        val req = Request.Builder()
+                            .url("${cfg.apiBaseUrl}/api/v1/hub/history?source=${encode(normalized)}")
+                            .header("Authorization", "Bearer ${cfg.token}")
+                            .delete()
+                            .build()
+                        httpClient.newCall(req).execute().close()
+                    }
+                }
+            }
+        }
     }
 
     suspend fun reportPlayProgress(
@@ -562,6 +731,26 @@ class OmniCoreClient(
         finished: Boolean = false,
         flush: Boolean = false,
     ) = withContext(Dispatchers.IO) {
+        if (isHongguo(item.source) || sessionId.startsWith("hg:")) {
+            val seriesId = item.authorId.ifBlank { item.id }
+            if (seriesId.isBlank()) return@withContext
+            val episodeId = if (item.authorId.isNotBlank()) item.id else ""
+            val epIndex = BADGE_DIGITS_REGEX.find(item.badge)
+                ?.groupValues?.getOrNull(1)?.toIntOrNull()?.minus(1)?.coerceAtLeast(0) ?: 0
+            guoDuoProvider.reportProgress(
+                mediaId = seriesId,
+                episodeId = episodeId,
+                episodeIndex = epIndex,
+                positionMs = positionSec.coerceAtLeast(0) * 1000L,
+                title = item.title,
+                cover = item.cover,
+            )
+            return@withContext
+        }
+        if (isDouyin(item.source) || sessionId.startsWith("dy:")) {
+            myDvProvider.recordWatchProgress(item = item, positionSec = positionSec, durationSec = durationSec)
+            return@withContext
+        }
         if (item.source.isBlank() || item.id.isBlank()) return@withContext
         val cardObj = JSONObject().apply {
             put("source", item.source)
@@ -589,10 +778,7 @@ class OmniCoreClient(
     }
 
     suspend fun getHongguoTrack(tab: String = "favorites"): List<OmniMediaItem> = withContext(Dispatchers.IO) {
-        val filterParam = encode("track=$tab")
-        val json = getJson("/api/v1/modes/hongguo/feed?channel=track&filter=$filterParam")
-        val arr = json.optJSONArray("items") ?: return@withContext emptyList()
-        parseMediaItems(arr, "hongguo")
+        guoDuoProvider.getHongguoTrack(tab = tab)
     }
 
     private fun parseMediaItem(obj: JSONObject, fallbackSource: String): OmniMediaItem =

@@ -15,6 +15,14 @@ local.properties
 .DS_Store
 
 *.apk
+*.aab
+*.jks
+*.keystore
+*.env
+dist/
+refs副本/
+ref_guoduo/
+ref_mydv/
 keystore/
 docs/
 libs/

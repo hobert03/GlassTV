@@ -23,7 +23,7 @@ build_abi() {
   [[ -x "$cc" ]] || { echo "clang not found at $cc" >&2; exit 1; }
   mkdir -p "$out"
 
-  echo "==> Building trimmed 3-platform Go core (YouTube, Douyin, Hongguo) for $abi (API $API)"
+  echo "==> Building slimmed YouTube-only Go core for $abi (API $API)"
   if [[ -n "$goarm" ]]; then
     CGO_ENABLED=1 GOOS=android GOARCH="$goarch" GOARM="$goarm" CC="$cc" \
       "$GO" build -trimpath -buildmode=c-shared \

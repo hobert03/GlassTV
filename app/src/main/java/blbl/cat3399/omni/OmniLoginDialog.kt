@@ -106,12 +106,6 @@ fun OmniLoginDialog(
             val res = cookieServer.start(
                 onStatus = { msg -> statusText = msg },
                 onCookieReceived = { normalizedJson ->
-                    val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
-                    if (cfg == null || cfg.error.isNotBlank()) {
-                        val errText = cfg?.error?.ifBlank { "聚合核心未就緒" } ?: "聚合核心未啟用"
-                        errorMsg = errText
-                        return@start Result.failure(IllegalStateException(errText))
-                    }
                     runCatching { client.importAuthCookies(mode, normalizedJson) }
                         .onSuccess { auth ->
                             errorMsg = null
@@ -286,14 +280,14 @@ fun OmniLoginDialog(
         statusText = "正在產生登入二維碼..."
         scope.launch {
             try {
-                val cfg = withTimeout(10_000L) {
-                    withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
-                }
-                if (cfg == null || cfg.error.isNotBlank()) {
-                    errorMsg = cfg?.error?.ifBlank { "聚合核心未就緒" } ?: "聚合核心未啟用"
-                    return@launch
-                }
                 if (mode == "youtube") {
+                    val cfg = withTimeout(10_000L) {
+                        withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+                    }
+                    if (cfg == null || cfg.error.isNotBlank()) {
+                        errorMsg = cfg?.error?.ifBlank { "聚合核心未就緒" } ?: "聚合核心未啟用"
+                        return@launch
+                    }
                     OmniCoreManager.ensureWebViewBridge(context)
                 }
                 val qr = withTimeout(10_000L) {

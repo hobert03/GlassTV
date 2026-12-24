@@ -67,9 +67,8 @@ private enum class OmniChannelTab(val label: String) {
 /**
  * External-platform Creator / Channel Page modeled directly on BiliGlass's `AerialUpChannelPage`.
  *
- * - Supports Douyin natively via Go Core `channel=author:<secUID>`
- * - For YouTube (where Go Core currently exposes no HTTP channel route), shows a clear hint
- *   with a one-click fallback to search videos by the creator's name.
+ * - Supports Douyin and YouTube natively via Go Core `channel=author:<id>`
+ * - Falls back to creator-name search if the channel ID is blank or unavailable.
  * - Zero GPU realtime blur (uses tiny 40x54 static cover backdrop).
  */
 @Composable
@@ -129,7 +128,7 @@ fun OmniChannelPage(
                 val msg = err.message.orEmpty()
                 if (!searchFallback && (msg.contains("404") || msg.contains("没有这个频道") || msg.contains("未知"))) {
                     routeUnsupported = true
-                    errorMsg = "Go Core 尚未開放 ${mode.uppercase()} 頻道主頁 HTTP 路由"
+                    errorMsg = "暫無法載入 ${mode.uppercase()} 頻道主頁，可改用搜尋查看創作者影片"
                 } else {
                     errorMsg = msg.ifBlank { "載入頻道內容失敗" }
                 }

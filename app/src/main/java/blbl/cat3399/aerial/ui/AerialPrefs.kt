@@ -20,12 +20,21 @@ enum class CoreMode {
     OMNI_CORE,
 }
 
+enum class HdrPeakNitsMode { AUTO_EDID, MANUAL }
+
 object AerialPrefs {
     private const val FILE = "aerial_bili_prefs"
     const val PREFS_FILE_NAME = FILE
     const val KEY_APP_LANGUAGE = "app_language"
     const val KEY_CORE_MODE = "core_mode"
     const val KEY_CORE_LOCKED = "core_locked"
+    const val KEY_ENABLED_PLATFORMS = "enabled_platforms"
+    const val KEY_LAST_PLATFORM = "last_active_platform"
+    const val PLATFORM_BILIBILI = "bilibili"
+    const val PLATFORM_YOUTUBE = "youtube"
+    const val PLATFORM_DOUYIN = "douyin"
+    const val PLATFORM_HONGGUO = "hongguo"
+    val ALL_PLATFORMS = listOf(PLATFORM_BILIBILI, PLATFORM_YOUTUBE, PLATFORM_DOUYIN, PLATFORM_HONGGUO)
     private const val KEY_DOLBY_MODE = "dolby_decoder_mode"
     private const val KEY_DV_POLICY = "dolby_vision_policy"
     private const val KEY_VISUAL_STYLE = "visual_style"
@@ -34,6 +43,13 @@ object AerialPrefs {
     private const val KEY_ACCENT_COLOR_STYLE = "accent_color_style"
     private const val KEY_AMBIENT_BACKDROP = "ambient_backdrop"
     private const val KEY_WSOLA_SPEED = "wsola_speed_enabled"
+    private const val KEY_HDMI_PASSTHROUGH = "hdmi_passthrough"
+    private const val KEY_UPMIX_MODE = "upmix_mode"
+    private const val KEY_GLASS_FORCE_UNLOCK = "glass_force_unlock"
+    private const val KEY_SDR_TO_HDR = "sdrToHdrEnabled"
+    private const val KEY_HDR_PEAK_MODE = "hdrPeakNitsMode"
+    private const val KEY_HDR_MANUAL_NITS = "hdrManualPeakNits"
+    private const val KEY_FRAME_INTERP = "frameInterpolationEnabled"
     private const val KEY_AUTO_PLAY_NEXT = "auto_play_next"
     private const val KEY_SINGLE_LOOP = "single_loop_enabled"
     private const val KEY_MATCH_FRAME_RATE = "match_frame_rate"
@@ -74,10 +90,72 @@ object AerialPrefs {
     fun lockCoreModeOnce(context: Context, mode: CoreMode): Boolean {
         val prefs = sp(context)
         if (prefs.getBoolean(KEY_CORE_LOCKED, false)) return false
+        val defaultPlatforms = when (mode) {
+            CoreMode.BILI_ONLY -> setOf(PLATFORM_BILIBILI)
+            CoreMode.OMNI_CORE -> ALL_PLATFORMS.toSet()
+        }
         return prefs.edit()
             .putString(KEY_CORE_MODE, mode.name)
             .putBoolean(KEY_CORE_LOCKED, true)
+            .putStringSet(KEY_ENABLED_PLATFORMS, defaultPlatforms)
             .commit()
+    }
+
+    fun normalizePlatformId(raw: String): String = when (raw.trim().lowercase()) {
+        "bili", "bilibili" -> PLATFORM_BILIBILI
+        "youtube", "yt" -> PLATFORM_YOUTUBE
+        "douyin", "dy" -> PLATFORM_DOUYIN
+        "hongguo", "hg" -> PLATFORM_HONGGUO
+        else -> raw.trim().lowercase()
+    }
+
+    @Synchronized
+    fun getEnabledPlatforms(context: Context): Set<String> {
+        val prefs = sp(context)
+        val stored = prefs.getStringSet(KEY_ENABLED_PLATFORMS, null)
+        if (stored != null && stored.isNotEmpty()) {
+            val filtered = ALL_PLATFORMS.filter { id ->
+                stored.any { normalizePlatformId(it) == id }
+            }.toCollection(LinkedHashSet())
+            if (filtered.isNotEmpty()) return filtered
+        }
+        // Auto-migrate legacy single-mode lock
+        val migrated = when (getLockedCoreMode(context)) {
+            CoreMode.BILI_ONLY -> linkedSetOf(PLATFORM_BILIBILI)
+            CoreMode.OMNI_CORE, null -> ALL_PLATFORMS.toCollection(LinkedHashSet())
+        }
+        prefs.edit().putStringSet(KEY_ENABLED_PLATFORMS, migrated).apply()
+        return migrated
+    }
+
+    @Synchronized
+    fun setEnabledPlatforms(context: Context, platforms: Set<String>): Set<String> {
+        val normalized = ALL_PLATFORMS.filter { id ->
+            platforms.any { normalizePlatformId(it) == id }
+        }.toCollection(LinkedHashSet())
+        val safe = if (normalized.isEmpty()) linkedSetOf(PLATFORM_BILIBILI) else normalized
+        sp(context).edit().putStringSet(KEY_ENABLED_PLATFORMS, safe).commit()
+        return safe
+    }
+
+    fun isPlatformEnabled(context: Context, platformId: String): Boolean {
+        val norm = normalizePlatformId(platformId)
+        return norm in getEnabledPlatforms(context)
+    }
+
+    fun isYouTubeEnabled(context: Context): Boolean =
+        isPlatformEnabled(context, PLATFORM_YOUTUBE)
+
+    fun getLastActivePlatform(context: Context): String {
+        val raw = sp(context).getString(KEY_LAST_PLATFORM, "").orEmpty()
+        return normalizePlatformId(raw).ifBlank { PLATFORM_BILIBILI }
+    }
+
+    fun setLastActivePlatform(context: Context, platformId: String) {
+        val norm = normalizePlatformId(platformId)
+        if (norm in ALL_PLATFORMS) {
+            sp(context).edit().putString(KEY_LAST_PLATFORM, norm).apply()
+        }
     }
 
     fun getDolbyDecoderMode(context: Context): DolbyDecoderMode =
@@ -119,16 +197,28 @@ object AerialPrefs {
             if (resolved.prefValue != raw) {
                 sp(context).edit().putString(KEY_BILIGLASS_THEME_STYLE, resolved.prefValue).apply()
             }
-            return resolved
+            return lockGlass(context, resolved)
         }
-        return when {
-            getVisualStyle(context) == GlassVisualStyle.M3_TONAL -> BiliGlassThemeStyle.GAPPS_LIGHT
-            getThemeMode(context) == GlassThemeMode.DARK -> BiliGlassThemeStyle.LIQUID_DARK
-            else -> BiliGlassThemeStyle.LIQUID_LIGHT
-        }
+        return lockGlass(
+            context,
+            when {
+                getVisualStyle(context) == GlassVisualStyle.M3_TONAL ->
+                    if (getThemeMode(context) == GlassThemeMode.DARK) BiliGlassThemeStyle.GAPPS_DARK else BiliGlassThemeStyle.GAPPS_LIGHT
+                getThemeMode(context) == GlassThemeMode.DARK -> BiliGlassThemeStyle.LIQUID_DARK
+                else -> BiliGlassThemeStyle.LIQUID_LIGHT
+            },
+        )
     }
 
-    fun setBiliGlassThemeStyle(context: Context, style: BiliGlassThemeStyle) {
+    /** Non-whitelisted SoCs keep liquid glass locked: it maps to the same-brightness GApps-like theme. */
+    private fun lockGlass(context: Context, style: BiliGlassThemeStyle): BiliGlassThemeStyle = when {
+        style.isGapps || isGlassAllowed(context) -> style
+        style == BiliGlassThemeStyle.LIQUID_DARK -> BiliGlassThemeStyle.GAPPS_DARK
+        else -> BiliGlassThemeStyle.GAPPS_LIGHT
+    }
+
+    fun setBiliGlassThemeStyle(context: Context, requested: BiliGlassThemeStyle) {
+        val style = lockGlass(context, requested)
         val (vis, mode) = when (style) {
             BiliGlassThemeStyle.LIQUID_LIGHT -> GlassVisualStyle.LIQUID_GLASS to GlassThemeMode.LIGHT
             BiliGlassThemeStyle.LIQUID_DARK -> GlassVisualStyle.LIQUID_GLASS to GlassThemeMode.DARK
@@ -156,6 +246,55 @@ object AerialPrefs {
     fun setAmbientBackdropEnabled(context: Context, enabled: Boolean) {
         sp(context).edit().putBoolean(KEY_AMBIENT_BACKDROP, enabled).apply()
     }
+
+    fun isSdrToHdrEnabled(context: Context): Boolean = sp(context).getBoolean(KEY_SDR_TO_HDR, false)
+
+    fun setSdrToHdrEnabled(context: Context, enabled: Boolean) {
+        sp(context).edit().putBoolean(KEY_SDR_TO_HDR, enabled).apply()
+    }
+
+    fun getHdrPeakNitsMode(context: Context): HdrPeakNitsMode =
+        if (sp(context).getString(KEY_HDR_PEAK_MODE, null) == HdrPeakNitsMode.MANUAL.name) HdrPeakNitsMode.MANUAL else HdrPeakNitsMode.AUTO_EDID
+
+    fun setHdrPeakNitsMode(context: Context, mode: HdrPeakNitsMode) {
+        sp(context).edit().putString(KEY_HDR_PEAK_MODE, mode.name).apply()
+    }
+
+    /** Manual peak luminance in nits, clamped to 100..4000 (default 600). */
+    fun getHdrManualPeakNits(context: Context): Int = sp(context).getInt(KEY_HDR_MANUAL_NITS, 600).coerceIn(100, 4000)
+
+    fun setHdrManualPeakNits(context: Context, nits: Int) {
+        sp(context).edit().putInt(KEY_HDR_MANUAL_NITS, nits.coerceIn(100, 4000)).apply()
+    }
+
+    fun isFrameInterpolationEnabled(context: Context): Boolean = sp(context).getBoolean(KEY_FRAME_INTERP, false)
+
+    fun setFrameInterpolationEnabled(context: Context, enabled: Boolean) {
+        sp(context).edit().putBoolean(KEY_FRAME_INTERP, enabled).apply()
+    }
+
+    fun isHdmiPassthroughEnabled(context: Context): Boolean = sp(context).getBoolean(KEY_HDMI_PASSTHROUGH, false)
+
+    fun setHdmiPassthroughEnabled(context: Context, enabled: Boolean) {
+        sp(context).edit().putBoolean(KEY_HDMI_PASSTHROUGH, enabled).apply()
+    }
+
+    /** 0 = off, 6 = 5.1, 8 = 7.1. */
+    fun getUpmixMode(context: Context): Int = sp(context).getInt(KEY_UPMIX_MODE, 0).let { if (it == 6 || it == 8) it else 0 }
+
+    fun setUpmixMode(context: Context, mode: Int) {
+        sp(context).edit().putInt(KEY_UPMIX_MODE, mode).apply()
+    }
+
+    fun isGlassForceUnlocked(context: Context): Boolean = sp(context).getBoolean(KEY_GLASS_FORCE_UNLOCK, false)
+
+    fun setGlassForceUnlocked(context: Context, enabled: Boolean) {
+        sp(context).edit().putBoolean(KEY_GLASS_FORCE_UNLOCK, enabled).apply()
+    }
+
+    /** Liquid glass is open on whitelisted SoCs, or anywhere once the advanced force-unlock is on. */
+    fun isGlassAllowed(context: Context): Boolean =
+        isGlassForceUnlocked(context) || DeviceProfileEngine.isGlassWhitelisted(DeviceProfileEngine.getSnapshot(context).tier)
 
     fun isWsolaEnabled(context: Context): Boolean =
         sp(context).getBoolean(KEY_WSOLA_SPEED, true)
@@ -290,7 +429,7 @@ object AerialPrefs {
     ) {
         val prefs = sp(context)
         val editor = prefs.edit()
-        val style = if (rec.renderEffectTier == RenderEffectTier.PRESET_ANIM) {
+        val style = if (rec.renderEffectTier == RenderEffectTier.PRESET_ANIM || !DeviceProfileEngine.isGlassWhitelisted(rec.tier)) {
             GlassVisualStyle.M3_TONAL
         } else {
             GlassVisualStyle.LIQUID_GLASS
@@ -312,7 +451,7 @@ object AerialPrefs {
             editor.putString(KEY_THEME_MODE, theme.prefValue)
         }
         if (!markOnlyMissing || !prefs.contains(KEY_AMBIENT_BACKDROP)) {
-            editor.putBoolean(KEY_AMBIENT_BACKDROP, rec.renderEffectTier != RenderEffectTier.PRESET_ANIM)
+            editor.putBoolean(KEY_AMBIENT_BACKDROP, style == GlassVisualStyle.LIQUID_GLASS)
         }
         if (!markOnlyMissing || !prefs.contains(KEY_DV_POLICY)) {
             editor.putString(KEY_DV_POLICY, dvPol.prefValue)

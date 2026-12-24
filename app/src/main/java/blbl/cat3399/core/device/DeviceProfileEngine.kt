@@ -139,6 +139,13 @@ object DeviceProfileEngine {
     private const val LEGACY_RAM_THRESHOLD_MB = 2253 // ~2.2 GiB
     private const val LEGACY_SDK_THRESHOLD = 28      // Android 9 (Pie)
 
+    /**
+     * SoC whitelist for the liquid-glass UI: flagship / qualified tiers default to it,
+     * mid/low-end boxes default to GApps-like themes (liquid glass locked unless force-unlocked).
+     */
+    fun isGlassWhitelisted(tier: DeviceTier): Boolean =
+        tier == DeviceTier.POCKET_TV_2 || tier == DeviceTier.FLAGSHIP_TV
+
     @Volatile
     private var appContextRef: Context? = null
 

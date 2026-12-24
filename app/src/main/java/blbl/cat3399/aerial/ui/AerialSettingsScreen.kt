@@ -66,6 +66,8 @@ import blbl.cat3399.BlblApp
 import blbl.cat3399.BuildConfig
 import blbl.cat3399.R
 import blbl.cat3399.aerial.audio.AerialDolbyRenderersFactory
+import blbl.cat3399.aerial.audio.AudioDspPolicy
+import blbl.cat3399.aerial.render.HdrPeakNits
 import blbl.cat3399.aerial.audio.DolbyDecoderMode
 import blbl.cat3399.aerial.audio.DolbyVisionPolicy
 import blbl.cat3399.aerial.glass.GlassThemeMode
@@ -114,6 +116,8 @@ fun MasterDetailSettingsPage(
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
     isOmniCore: Boolean = false,
+    enabledPlatforms: Set<String> = AerialPrefs.ALL_PLATFORMS.toSet(),
+    onEnabledPlatformsChanged: (Set<String>) -> Unit = {},
     onOmniAuthChanged: () -> Unit = {},
     checkingUpdate: Boolean,
     updateStatusText: String?,
@@ -131,6 +135,17 @@ fun MasterDetailSettingsPage(
     val rightFirstFocus = remember { FocusRequester() }
 
     val deviceSnap = remember { DeviceProfileEngine.getSnapshot(context) }
+    val glassWhitelisted = remember { DeviceProfileEngine.isGlassWhitelisted(deviceSnap.tier) }
+    var glassForceUnlock by remember { mutableStateOf(AerialPrefs.isGlassForceUnlocked(context)) }
+    val glassAllowed = glassWhitelisted || glassForceUnlock
+    var hdmiPassthrough by remember { mutableStateOf(AerialPrefs.isHdmiPassthroughEnabled(context)) }
+    var upmixMode by remember { mutableStateOf(AerialPrefs.getUpmixMode(context)) }
+    var sdrToHdr by remember { mutableStateOf(AerialPrefs.isSdrToHdrEnabled(context)) }
+    var hdrPeakMode by remember { mutableStateOf(AerialPrefs.getHdrPeakNitsMode(context)) }
+    var hdrManualNits by remember { mutableStateOf(AerialPrefs.getHdrManualPeakNits(context)) }
+    var frameInterp by remember { mutableStateOf(AerialPrefs.isFrameInterpolationEnabled(context)) }
+    val edidNits = remember { HdrPeakNits.edidPeakNits(context) }
+    var showNitsDialog by remember { mutableStateOf(false) }
     val caps = remember { AerialDolbyRenderersFactory.probeCapabilities(context) }
     var hdrProfile by remember { mutableStateOf(HdrCompatEngine.peekCachedProfile() ?: HdrDeviceProfile.SafeSdrFallback) }
     LaunchedEffect(Unit) {
@@ -376,6 +391,42 @@ fun MasterDetailSettingsPage(
                                     )
                                 }
                             }
+                            SettingsInnerCard(
+                                title = "平台組合（4 選 N）",
+                                subtitle = "自由勾選要顯示的平台（至少保留 1 個）。關閉 YouTube 時不會載入 Go Core，記憶體開銷為零。",
+                                isGapps = isGapps,
+                            ) {
+                                val platformOptions = listOf(
+                                    AerialPrefs.PLATFORM_BILIBILI to "B 站",
+                                    AerialPrefs.PLATFORM_YOUTUBE to "YouTube",
+                                    AerialPrefs.PLATFORM_DOUYIN to "抖音",
+                                    AerialPrefs.PLATFORM_HONGGUO to "紅果短劇",
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    platformOptions.forEach { (pid, label) ->
+                                        val isOn = pid in enabledPlatforms
+                                        SettingsRadioPill(
+                                            text = if (isOn) "✓ $label" else label,
+                                            selected = isOn,
+                                            modifier = Modifier.focusProperties { left = activeLeftFocus },
+                                            onClick = {
+                                                val next = enabledPlatforms.toMutableSet()
+                                                if (isOn) {
+                                                    if (next.size <= 1) return@SettingsRadioPill
+                                                    next.remove(pid)
+                                                } else {
+                                                    next.add(pid)
+                                                }
+                                                val saved = AerialPrefs.setEnabledPlatforms(context, next)
+                                                onEnabledPlatformsChanged(saved)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         SettingsCategory.APPEARANCE -> {
@@ -384,7 +435,7 @@ fun MasterDetailSettingsPage(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    BiliGlassThemeStyle.entries.forEachIndexed { idx, st ->
+                                    BiliGlassThemeStyle.entries.filter { glassAllowed || it.isGapps }.forEachIndexed { idx, st ->
                                         SettingsRadioPill(
                                             text = st.labelHk,
                                             selected = glassThemeStyle == st,
@@ -402,6 +453,31 @@ fun MasterDetailSettingsPage(
                                     }
                                 }
                             }
+
+                            SettingsSwitchCard(
+                                title = "進階：強制解鎖液態玻璃",
+                                subtitle = if (glassWhitelisted) {
+                                    "本機為白名單晶片，液態玻璃已預設開放"
+                                } else {
+                                    "本機非白名單晶片，預設鎖定液態玻璃以保流暢；解鎖後可能卡頓"
+                                },
+                                checked = glassAllowed,
+                                enabled = !glassWhitelisted,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    if (!glassWhitelisted) {
+                                        glassForceUnlock = !glassForceUnlock
+                                        AerialPrefs.setGlassForceUnlocked(context, glassForceUnlock)
+                                        val cur = AerialPrefs.getBiliGlassThemeStyle(context)
+                                        AerialPrefs.setBiliGlassThemeStyle(context, cur)
+                                        onGlassThemeStyleChanged(cur)
+                                        onThemeModeChanged(AerialPrefs.getThemeMode(context))
+                                        onVisualStyleChanged(AerialPrefs.getVisualStyle(context))
+                                        onAmbientChanged(AerialPrefs.isAmbientBackdropEnabled(context))
+                                    }
+                                },
+                            )
 
                             SettingsInnerCard(
                                 title = "色彩風格",
@@ -452,6 +528,37 @@ fun MasterDetailSettingsPage(
 
                         SettingsCategory.PLAYBACK -> {
                             SettingsSubHeader("音訊與 HDR 解碼")
+                            SettingsSwitchCard(
+                                title = "杜比全景聲 HDMI 直通",
+                                subtitle = AudioDspPolicy.statusText(hdmiPassthrough, upmixMode, 1.0f) +
+                                    "\n倍速非 1.0x 或開啟升混時自動退回 PCM（重新開啟播放器後生效）",
+                                checked = hdmiPassthrough,
+                                enabled = true,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    hdmiPassthrough = !hdmiPassthrough
+                                    AerialPrefs.setHdmiPassthroughEnabled(context, hdmiPassthrough)
+                                },
+                            )
+                            SettingsInnerCard(
+                                title = "立體聲升混（2.0 → 5.1 / 7.1）",
+                                subtitle = "目前：${AudioDspPolicy.upmixLabel(upmixMode)}；開啟時會停用 HDMI 直通",
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    listOf(AudioDspPolicy.UPMIX_OFF, AudioDspPolicy.UPMIX_5_1, AudioDspPolicy.UPMIX_7_1).forEach { m ->
+                                        SettingsRadioPill(
+                                            text = AudioDspPolicy.upmixLabel(m),
+                                            selected = upmixMode == m,
+                                            onClick = {
+                                                upmixMode = m
+                                                AerialPrefs.setUpmixMode(context, m)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                             SettingsInnerCard(title = "杜比全景聲解碼引擎", subtitle = dolbyMode.descHk, isGapps = isGapps) {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -532,6 +639,71 @@ fun MasterDetailSettingsPage(
                                     }
                                 }
                             }
+
+                            SettingsSubHeader("畫質增強（實驗性）")
+                            SettingsSwitchCard(
+                                title = "SDR → HDR 增強",
+                                subtitle = "單 Pass GLSL 逆色調映射，平滑拉升亮部動態範圍並保護膚色與暗部（需重新播放生效）",
+                                checked = sdrToHdr,
+                                enabled = true,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    sdrToHdr = !sdrToHdr
+                                    AerialPrefs.setSdrToHdrEnabled(context, sdrToHdr)
+                                },
+                            )
+                            SettingsInnerCard(
+                                title = "HDR 峰值亮度模式",
+                                subtitle = if (hdrPeakMode == HdrPeakNitsMode.AUTO_EDID) {
+                                    "自動讀取 EDID：目前偵測到 $edidNits nits"
+                                } else {
+                                    "手動指定峰值亮度：$hdrManualNits nits"
+                                },
+                                isGapps = isGapps,
+                            ) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SettingsRadioPill(
+                                        text = "自動 EDID（$edidNits nits）",
+                                        selected = hdrPeakMode == HdrPeakNitsMode.AUTO_EDID,
+                                        onClick = {
+                                            hdrPeakMode = HdrPeakNitsMode.AUTO_EDID
+                                            AerialPrefs.setHdrPeakNitsMode(context, HdrPeakNitsMode.AUTO_EDID)
+                                        },
+                                    )
+                                    SettingsRadioPill(
+                                        text = "手動指定（$hdrManualNits nits）",
+                                        selected = hdrPeakMode == HdrPeakNitsMode.MANUAL,
+                                        onClick = {
+                                            hdrPeakMode = HdrPeakNitsMode.MANUAL
+                                            AerialPrefs.setHdrPeakNitsMode(context, HdrPeakNitsMode.MANUAL)
+                                        },
+                                    )
+                                    SettingsRadioPill(
+                                        text = "輸入數值…",
+                                        selected = false,
+                                        onClick = { showNitsDialog = true },
+                                    )
+                                }
+                            }
+                            SettingsSwitchCard(
+                                title = "受限 2x 動態補幀",
+                                subtitle = if (glassAllowed) {
+                                    "僅對 ≤ 30fps 片源生效，帶場景切換閾值保護；高幀率片源自動旁路"
+                                } else {
+                                    "已鎖定：需白名單晶片或於「外觀」進階設定強制解鎖液態玻璃後方可啟用"
+                                },
+                                checked = frameInterp && glassAllowed,
+                                enabled = glassAllowed,
+                                isGapps = isGapps,
+                                leftFocus = activeLeftFocus,
+                                onToggle = {
+                                    if (glassAllowed) {
+                                        frameInterp = !frameInterp
+                                        AerialPrefs.setFrameInterpolationEnabled(context, frameInterp)
+                                    }
+                                },
+                            )
 
                             SettingsSubHeader("播放行為")
                             SettingsSwitchCard(
@@ -660,6 +832,21 @@ fun MasterDetailSettingsPage(
             }
         }
 
+        if (showNitsDialog) {
+            PeakNitsNumpadDialog(
+                initialNits = hdrManualNits,
+                onDismiss = { showNitsDialog = false },
+                onConfirm = { nits ->
+                    val clamped = nits.coerceIn(100, 4000)
+                    hdrManualNits = clamped
+                    hdrPeakMode = HdrPeakNitsMode.MANUAL
+                    AerialPrefs.setHdrManualPeakNits(context, clamped)
+                    AerialPrefs.setHdrPeakNitsMode(context, HdrPeakNitsMode.MANUAL)
+                    showNitsDialog = false
+                },
+            )
+        }
+
         if (showLanguageDialog) {
             LanguagePickerDialog(
                 currentTag = currentLanguage,
@@ -691,6 +878,100 @@ fun MasterDetailSettingsPage(
  * D-Pad-friendly, zero-GPU-blur Liquid Glass radio dialog for switching app language.
  * Uses a clean translucent tinted glass card with subtle rim border (no RenderEffect / Modifier.blur).
  */
+@Composable
+private fun PeakNitsNumpadDialog(
+    initialNits: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit,
+) {
+    val m3 = LocalBiliGlassVisualConfig.current.m3Tonal
+    var text by remember { mutableStateOf(initialNits.coerceIn(100, 4000).toString()) }
+    val parsed = text.toIntOrNull()
+    val valid = parsed != null && parsed in 100..4000
+    val rows = listOf(
+        listOf("1", "2", "3"),
+        listOf("4", "5", "6"),
+        listOf("7", "8", "9"),
+        listOf("清除", "0", "退格"),
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.65f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(340.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(if (m3.isDark) Color(0xFF1A1C22) else Color(0xFFF6F6F9))
+                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(22.dp))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            BasicText(
+                text = "手動峰值亮度（100–4000 nits）",
+                style = GlassType.Title.copy(color = if (m3.isDark) Color.White else Color(0xFF111113)),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (m3.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f))
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                BasicText(
+                    text = "${text.ifEmpty { "0" }} nits",
+                    style = GlassType.Title.copy(
+                        color = if (valid) (if (m3.isDark) Color.White else Color(0xFF111113)) else Color(0xFFFF6B6B),
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                )
+            }
+            rows.forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    row.forEach { key ->
+                        SettingsRadioPill(
+                            text = key,
+                            selected = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                when (key) {
+                                    "清除" -> text = ""
+                                    "退格" -> if (text.isNotEmpty()) text = text.dropLast(1)
+                                    else -> if (text.length < 4) text = (text + key).trimStart('0').ifEmpty { "0" }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SettingsRadioPill(
+                    text = "取消",
+                    selected = false,
+                    modifier = Modifier.weight(1f),
+                    onClick = onDismiss,
+                )
+                SettingsRadioPill(
+                    text = "確認",
+                    selected = valid,
+                    modifier = Modifier.weight(1f),
+                    onClick = { if (valid) onConfirm(parsed!!) },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun LanguagePickerDialog(
     currentTag: String,
@@ -870,16 +1151,15 @@ private fun OmniAccountsSettingsSection(
 
     fun refreshStatuses() {
         scope.launch {
-            val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
-            if (cfg == null || cfg.error.isNotBlank()) return@launch
+            if (AerialPrefs.isYouTubeEnabled(context)) {
+                withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
+            }
             runCatching { client.getAuthStatus() }.onSuccess { statuses = it }
         }
     }
 
     LaunchedEffect(Unit) {
-        if (OmniCoreManager.isLoaded()) {
-            runCatching { client.getAuthStatus() }.onSuccess { statuses = it }
-        }
+        runCatching { client.getAuthStatus() }.onSuccess { statuses = it }
     }
 
     val targets = listOf(

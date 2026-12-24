@@ -132,19 +132,15 @@ func (base) SetProxy(string) error                      { return nil }
 func (base) Trim()                                      {}
 func (base) Close()                                     {}
 
-// modeMeta is each built-in mode's static card (3 platforms only).
+// modeMeta is each built-in mode's static card (YouTube only in slimmed Go core).
 var modeMeta = map[Mode]ModeInfo{
 	ModeYouTube: {ID: ModeYouTube, Name: "MyYouTube", Label: "YouTube", Group: "video_community", AccentColor: "#FF0033"},
-	ModeDouyin:  {ID: ModeDouyin, Name: "MyDouyin", Label: "抖音", Group: "short_video", AccentColor: "#FE2C55", IsVertical: true},
-	ModeHongguo: {ID: ModeHongguo, Name: "MyHongguo", Label: "红果短剧", Group: "hongguo", AccentColor: "#FF4D4F", IsVertical: true},
 }
 
 // sessionFiles is where each built-in mode that signs in keeps its login, relative to
 // the config dir (os.UserConfigDir()), as on the desktop.
 var sessionFiles = map[Mode]string{
-	ModeHongguo: "Douyin/hongguo-session.json",
 	ModeYouTube: "Douyin/youtube-session.json",
-	ModeDouyin:  "Douyin/cookies.json",
 }
 
 // hubSource maps a mode to the hub's source; they share their ids.

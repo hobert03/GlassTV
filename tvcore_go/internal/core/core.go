@@ -81,6 +81,8 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	if dataDir == "" || cacheDir == "" {
 		return nil, errors.New("core: dataDir and cacheDir are required")
 	}
+	debug.SetMemoryLimit(64 << 20)
+	debug.SetGCPercent(50)
 	for _, d := range []string{dataDir, cacheDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err

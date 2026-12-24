@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -84,11 +85,9 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
-import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -122,6 +121,7 @@ import blbl.cat3399.aerial.glass.GlassSurface
 import blbl.cat3399.aerial.glass.GlassType
 import blbl.cat3399.aerial.glass.liquidGlassSurface
 import blbl.cat3399.aerial.subtitle.DrawerOptionItem
+import blbl.cat3399.aerial.audio.AudioDspPolicy
 import blbl.cat3399.aerial.subtitle.MediaComprehensiveDrawer
 import blbl.cat3399.aerial.subtitle.SubtitleCue
 import blbl.cat3399.aerial.subtitle.SubtitleEngine
@@ -150,6 +150,7 @@ import blbl.cat3399.omni.OmniCapsuleAction
 import blbl.cat3399.omni.OmniComment
 import blbl.cat3399.omni.OmniCommentsDrawer
 import blbl.cat3399.omni.OmniCoreClient
+import blbl.cat3399.omni.OmniMediaSourceFactory
 import blbl.cat3399.omni.OmniDrawerKind
 import blbl.cat3399.omni.OmniHistoryStore
 import blbl.cat3399.omni.OmniMediaItem
@@ -167,10 +168,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Single mutually-exclusive drawer state (replaces scattered per-drawer booleans). */
+private enum class ActivePlayerDrawer { NONE, COMPREHENSIVE, COMMENTS, PLAYLIST }
+
 private enum class PlayerDrawerTab(val label: String) {
     Audio("音質選擇"),
     Quality("畫質選擇"),
-    Speed("倍速 / 畫面"),
+    Display("畫面 / 彈幕"),
     Season("合集"),
     Parts("選集 / 推薦"),
     Comments("評論"),
@@ -416,7 +420,28 @@ private fun AerialPlayerScreen(
     // Ergonomic OSD & Drawer state + deterministic focus management
     var osdVisible by remember { mutableStateOf(false) }
     var osdInteractionTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var drawerTab by remember { mutableStateOf<PlayerDrawerTab?>(null) }
+    var activeDrawer by remember { mutableStateOf(ActivePlayerDrawer.NONE) }
+    var playlistTab by remember { mutableStateOf(PlayerDrawerTab.Season) }
+    val drawerTab by remember {
+        derivedStateOf {
+            when (activeDrawer) {
+                ActivePlayerDrawer.COMMENTS -> PlayerDrawerTab.Comments
+                ActivePlayerDrawer.PLAYLIST -> playlistTab
+                else -> null
+            }
+        }
+    }
+    fun setDrawerTab(t: PlayerDrawerTab?) {
+        when (t) {
+            null -> activeDrawer = ActivePlayerDrawer.NONE
+            PlayerDrawerTab.Comments -> activeDrawer = ActivePlayerDrawer.COMMENTS
+            else -> {
+                playlistTab = t
+                activeDrawer = ActivePlayerDrawer.PLAYLIST
+            }
+        }
+    }
+    var lastClosedDrawer by remember { mutableStateOf(ActivePlayerDrawer.NONE) }
     var clockText by remember { mutableStateOf("") }
 
     val playPauseFocus = remember { FocusRequester() }
@@ -433,11 +458,12 @@ private fun AerialPlayerScreen(
     var omniPlaylist by remember { mutableStateOf<OmniPlaylistInfo?>(null) }
     var subtitleOptions by remember { mutableStateOf<List<SubtitleTrackOption>>(emptyList()) }
     var activeSubtitleId by remember { mutableStateOf<String?>(null) }
+    var hgSeriesId by remember { mutableStateOf(if (sourceMode == "hongguo") initMediaId else "") }
     var activeSubtitleCues by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var activeSubtitleText by remember { mutableStateOf<String?>(null) }
     var subtitleFontSize by remember { mutableStateOf(SubtitleFontSize.MEDIUM) }
     var subtitleHint by remember { mutableStateOf<String?>(null) }
-    var showComprehensiveDrawer by remember { mutableStateOf(false) }
+    val showComprehensiveDrawer by remember { derivedStateOf { activeDrawer == ActivePlayerDrawer.COMPREHENSIVE } }
     var lastYtWatchtimeSyncMs by remember { mutableLongStateOf(0L) }
 
     fun showToast(msg: String) {
@@ -445,6 +471,7 @@ private fun AerialPlayerScreen(
     }
 
     fun buildExoPlayer(mode: DolbyDecoderMode): ExoPlayer {
+        AudioDspPolicy.forcePcm = speed != 1.0f
         val renderers = AerialDolbyRenderersFactory(
             context = activity.applicationContext,
             decoderMode = mode,
@@ -452,10 +479,17 @@ private fun AerialPlayerScreen(
         )
         // Adaptive multi-chip LoadControl: fast startup for short vertical feeds while keeping native Bilibili untouched
         val loadControl = when {
-            isShortVertical -> DefaultLoadControl.Builder()
-                .setBufferDurationsMs(8_000, 20_000, 400, 1_200)
-                .setBackBuffer(6_000, false)
-                .build()
+            isShortVertical -> if (chipProfile.isLowRam) {
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(6_000, 14_000, 400, 1_000)
+                    .setBackBuffer(3_000, false)
+                    .build()
+            } else {
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(8_000, 20_000, 400, 1_200)
+                    .setBackBuffer(6_000, false)
+                    .build()
+            }
             chipProfile.isLowRam -> DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 35_000, 1_500, 3_000)
                 .setBackBuffer(15_000, true)
@@ -807,6 +841,7 @@ private fun AerialPlayerScreen(
                     decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
                 ) {
                     activeVideoFormat = format
+                    blbl.cat3399.aerial.render.VideoEffectPlanner.apply(activity, player, format.frameRate)
                 }
             },
         )
@@ -825,6 +860,29 @@ private fun AerialPlayerScreen(
         old.release()
         prepareMediaSource(next, activeVideo, activeAudio, bundle?.progressiveUrl, pos)
         showToast("解碼引擎：${newMode.labelHk}")
+    }
+
+    fun rebuildPlayerLive() {
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val old = exoPlayer
+        val next = buildExoPlayer(decoderMode)
+        attachListeners(next)
+        exoPlayer = next
+        playerViewRef?.player = next
+        old.release()
+        prepareMediaSource(next, activeVideo, activeAudio, bundle?.progressiveUrl, pos)
+    }
+
+    /** Speed change with DSP mutual exclusion: passthrough falls back to PCM while speed != 1.0x. */
+    fun applySpeed(spd: Float) {
+        speed = spd
+        val passthroughWanted = decoderMode == DolbyDecoderMode.SYSTEM_MS12_ONLY || AerialPrefs.isHdmiPassthroughEnabled(activity)
+        val wantPcm = spd != 1.0f
+        if (passthroughWanted && AudioDspPolicy.forcePcm != wantPcm) {
+            AudioDspPolicy.forcePcm = wantPcm
+            if (!isOmni) rebuildPlayerLive()
+        }
+        exoPlayer.setPlaybackSpeed(spd)
     }
 
     fun loadTarget(
@@ -847,7 +905,7 @@ private fun AerialPlayerScreen(
         title = nextTitle
         owner = nextOwner
         cover = nextCover
-        drawerTab = null
+        setDrawerTab(null)
         triedFfmpegAutoFallback = false
         videoFallbackCount = 0
         loadedDmSegments.clear()
@@ -1013,7 +1071,7 @@ private fun AerialPlayerScreen(
         owner = target.author
         cover = target.cover
         runCatching { OmniHistoryStore.recordWatch(activity, target) }
-        drawerTab = null
+        setDrawerTab(null)
         omniDrawer = OmniDrawerKind.None
         omniComments = emptyList()
         omniCommentsCursor = ""
@@ -1027,9 +1085,12 @@ private fun AerialPlayerScreen(
 
         scope.launch {
             runCatching {
+                val isHgEpisodeSwitch = sourceMode == "hongguo" && hgSeriesId.isNotBlank() &&
+                    omniEpisodes.any { it.id == target.id }
                 omniClient.play(
                     mode = sourceMode,
-                    mediaId = target.id,
+                    mediaId = if (isHgEpisodeSwitch) hgSeriesId else target.id,
+                    episodeId = if (isHgEpisodeSwitch) target.id else "",
                     quality = qualityOverride,
                     audioTrack = audioTrackOverride,
                 )
@@ -1087,28 +1148,7 @@ private fun AerialPlayerScreen(
                         errorMsg = "未取得可播放串流位址"
                         return@onSuccess
                     }
-                    val httpFactory = DefaultHttpDataSource.Factory()
-                        .setAllowCrossProtocolRedirects(true)
-                        .apply {
-                            if (session.headers.isNotEmpty()) {
-                                setDefaultRequestProperties(session.headers)
-                            }
-                        }
-                    val isHls = session.streamType.equals("hls", ignoreCase = true) ||
-                        session.streamUrl.contains(".m3u8", ignoreCase = true)
-                    val videoUri = Uri.parse(session.streamUrl)
-                    val vSrc = if (isHls) {
-                        HlsMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(videoUri))
-                    } else {
-                        ProgressiveMediaSource.Factory(httpFactory).createMediaSource(MediaItem.fromUri(videoUri))
-                    }
-                    val mediaSource = if (session.audioUrl.isNotBlank()) {
-                        val aSrc = ProgressiveMediaSource.Factory(httpFactory)
-                            .createMediaSource(MediaItem.fromUri(Uri.parse(session.audioUrl)))
-                        MergingMediaSource(true, vSrc, aSrc)
-                    } else {
-                        vSrc
-                    }
+                    val mediaSource = OmniMediaSourceFactory.create(session)
                     loadingMsg = null
                     errorMsg = null
                     exoPlayer.setMediaSource(mediaSource)
@@ -1222,21 +1262,27 @@ private fun AerialPlayerScreen(
     }
 
     // Ergonomic auto-focus: grab focus into drawer on open/tab switch, restore to Play/Pause on close
-    LaunchedEffect(osdVisible, drawerTab) {
+    LaunchedEffect(osdVisible, activeDrawer) {
         if (drawerTab != null) {
+            lastClosedDrawer = activeDrawer
             delay(90L)
             if (runCatching { drawerFocus.requestFocus() }.isFailure) {
                 runCatching { drawerTabFocus.requestFocus() }
             }
+        } else if (activeDrawer == ActivePlayerDrawer.COMPREHENSIVE) {
+            lastClosedDrawer = activeDrawer // the comprehensive drawer grabs its own focus
         } else if (osdVisible) {
+            // Drawer closed: restore focus to the control that opened it.
+            val target = if (lastClosedDrawer == ActivePlayerDrawer.COMPREHENSIVE) comprehensiveBtnFocus else playPauseFocus
+            lastClosedDrawer = ActivePlayerDrawer.NONE
             delay(60L)
-            runCatching { playPauseFocus.requestFocus() }
+            runCatching { target.requestFocus() }
         }
     }
 
     // Auto-hide OSD after 4.5s of inactivity during active playback
-    LaunchedEffect(osdVisible, osdInteractionTick, isPlaying, drawerTab) {
-        if (osdVisible && isPlaying && drawerTab == null) {
+    LaunchedEffect(osdVisible, osdInteractionTick, isPlaying, activeDrawer) {
+        if (osdVisible && isPlaying && activeDrawer == ActivePlayerDrawer.NONE) {
             delay(4500L)
             osdVisible = false
         }
@@ -1504,8 +1550,8 @@ private fun AerialPlayerScreen(
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
                     when {
-                        drawerTab != null -> {
-                            drawerTab = null
+                        activeDrawer != ActivePlayerDrawer.NONE -> {
+                            activeDrawer = ActivePlayerDrawer.NONE
                             true
                         }
                         osdVisible -> {
@@ -1520,17 +1566,17 @@ private fun AerialPlayerScreen(
                     }
                 }
                 KeyEvent.KEYCODE_MENU -> {
-                    if (drawerTab != null) {
-                        drawerTab = null
+                    if (activeDrawer != ActivePlayerDrawer.NONE) {
+                        activeDrawer = ActivePlayerDrawer.NONE
                     } else if (isHongguo) {
                         osdVisible = true
-                        drawerTab = PlayerDrawerTab.Parts
+                        setDrawerTab(PlayerDrawerTab.Parts)
                     } else if (isOmni) {
                         osdVisible = true
-                        drawerTab = PlayerDrawerTab.Comments
+                        setDrawerTab(PlayerDrawerTab.Comments)
                     } else {
                         osdVisible = true
-                        drawerTab = PlayerDrawerTab.Audio
+                        setDrawerTab(PlayerDrawerTab.Season)
                     }
                     true
                 }
@@ -1571,10 +1617,10 @@ private fun AerialPlayerScreen(
                     if (!osdVisible && drawerTab == null) {
                         if (isHongguo) {
                             osdVisible = true
-                            drawerTab = PlayerDrawerTab.Parts
+                            setDrawerTab(PlayerDrawerTab.Parts)
                         } else if (sourceMode == "douyin") {
                             osdVisible = true
-                            drawerTab = PlayerDrawerTab.Comments
+                            setDrawerTab(PlayerDrawerTab.Comments)
                         } else {
                             seekRelative(10_000L)
                         }
@@ -1637,7 +1683,7 @@ private fun AerialPlayerScreen(
                 detectTapGestures(
                     onTap = {
                         osdInteractionTick = System.currentTimeMillis()
-                        if (drawerTab != null) drawerTab = null
+                        if (drawerTab != null) setDrawerTab(null)
                         else osdVisible = !osdVisible
                     },
                 )
@@ -1806,8 +1852,7 @@ private fun AerialPlayerScreen(
                             speed < 2.0f -> 2.0f
                             else -> 1.0f
                         }
-                        speed = nextSpeed
-                        exoPlayer.setPlaybackSpeed(nextSpeed)
+                        applySpeed(nextSpeed)
                         showToast("倍速：${nextSpeed}x")
                         capsuleTick = SystemClock.uptimeMillis()
                     },
@@ -1990,13 +2035,13 @@ private fun AerialPlayerScreen(
 
         // 5 & 6. OSD + Right-side Drawer hosted inside TvOverlayHost for deterministic focus trap & restore
         TvOverlayHost(
-            overlayVisible = drawerTab != null,
-            onDismissOverlay = { drawerTab = null },
+            overlayVisible = activeDrawer != ActivePlayerDrawer.NONE,
+            onDismissOverlay = { activeDrawer = ActivePlayerDrawer.NONE },
             overlayInitialFocus = drawerFocus,
             fallbackRestoreFocus = playPauseFocus,
             content = {
         AnimatedVisibility(
-            visible = osdVisible,
+            visible = osdVisible && activeDrawer == ActivePlayerDrawer.NONE,
             enter = fadeIn(tween(180, easing = GlassMotion.EaseOut)),
             exit = fadeOut(tween(200)),
             modifier = Modifier.fillMaxSize(),
@@ -2005,8 +2050,8 @@ private fun AerialPlayerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .focusProperties {
-                        canFocus = (drawerTab == null)
-                        onEnter = { if (drawerTab != null) cancelFocusChange() }
+                        canFocus = (activeDrawer == ActivePlayerDrawer.NONE)
+                        onEnter = { if (activeDrawer != ActivePlayerDrawer.NONE) cancelFocusChange() }
                     }
                     .focusGroup(),
             ) {
@@ -2392,7 +2437,7 @@ private fun AerialPlayerScreen(
                             }
                             val compLabel = buildString {
                                 append("綜合")
-                                val detail = listOfNotNull(qualityBadgeText.takeIf { it.isNotBlank() }, subBadgeText).joinToString(" · ")
+                                val detail = listOfNotNull(qualityBadgeText.takeIf { it.isNotBlank() }, subBadgeText, "${speed}x".takeIf { speed != 1.0f }).joinToString(" · ")
                                 if (detail.isNotBlank()) append("  ").append(detail)
                             }
                             GlassPillButton(
@@ -2407,15 +2452,10 @@ private fun AerialPlayerScreen(
                                     )
                                 },
                                 onClick = {
-                                    drawerTab = null
-                                    showComprehensiveDrawer = true
+                                    setDrawerTab(null)
+                                    activeDrawer = ActivePlayerDrawer.COMPREHENSIVE
                                 },
                                 modifier = Modifier.focusRequester(comprehensiveBtnFocus),
-                            )
-                            GlassPillButton(
-                                text = "${speed}x",
-                                selected = speed != 1.0f || drawerTab == PlayerDrawerTab.Speed,
-                                onClick = { drawerTab = PlayerDrawerTab.Speed },
                             )
                             if (!isOmni) {
                                 GlassPillButton(
@@ -2436,19 +2476,19 @@ private fun AerialPlayerScreen(
                                         else -> "選集/推薦"
                                     },
                                     selected = drawerTab == PlayerDrawerTab.Parts,
-                                    onClick = { drawerTab = PlayerDrawerTab.Parts },
+                                    onClick = { setDrawerTab(PlayerDrawerTab.Parts) },
                                 )
                             }
                             GlassPillButton(
                                 text = "評論",
                                 selected = drawerTab == PlayerDrawerTab.Comments,
-                                onClick = { drawerTab = PlayerDrawerTab.Comments },
+                                onClick = { setDrawerTab(PlayerDrawerTab.Comments) },
                             )
                             if (!isOmni) {
                                 GlassPillButton(
                                     text = "診斷",
                                     selected = drawerTab == PlayerDrawerTab.Diag,
-                                    onClick = { drawerTab = PlayerDrawerTab.Diag },
+                                    onClick = { setDrawerTab(PlayerDrawerTab.Diag) },
                                 )
                             }
                         }
@@ -2466,30 +2506,32 @@ private fun AerialPlayerScreen(
             exit = slideOutHorizontally(tween(200, easing = GlassMotion.EaseInOut)) { it } + fadeOut(tween(140)),
             modifier = Modifier.align(Alignment.CenterEnd).padding(18.dp),
         ) {
-            val tab = drawerTab ?: PlayerDrawerTab.Audio
+            val tab = drawerTab ?: PlayerDrawerTab.Season
             val seasonCount = bundle?.ugcSeasonEpisodes?.size ?: 0
             val relatedCount = bundle?.related?.size ?: 0
-            val tabEntries = remember(seasonCount, relatedCount, isOmni, isHongguo, omniEpisodes.size) {
+            val tabEntries = remember(seasonCount, relatedCount, isOmni, isHongguo, sourceMode, omniEpisodes.size) {
                 if (isOmni) {
                     buildList {
-                        if (isHongguo) add(PlayerDrawerTab.Parts to "選集 (${omniEpisodes.size})")
-                        add(PlayerDrawerTab.Comments to "評論")
-                        add(PlayerDrawerTab.Speed to "倍速")
+                        if (isHongguo) {
+                            add(PlayerDrawerTab.Parts to "選集 (${omniEpisodes.size})")
+                        } else if (sourceMode == "youtube") {
+                            add(PlayerDrawerTab.Parts to "合集 / 推薦")
+                        }
+                        add(PlayerDrawerTab.Display to "畫面")
                     }
                 } else {
                     listOf(
-                        PlayerDrawerTab.Audio to "音質",
-                        PlayerDrawerTab.Quality to "畫質",
-                        PlayerDrawerTab.Speed to "倍速",
                         PlayerDrawerTab.Season to "合集 ($seasonCount)",
                         PlayerDrawerTab.Parts to "推薦 ($relatedCount)",
+                        PlayerDrawerTab.Display to "畫面",
                         PlayerDrawerTab.Diag to "診斷",
                     )
                 }
             }
+            val commentsIsDark = LocalBiliGlassVisualConfig.current.m3Tonal.isDark
             GlassSurface(
                 corner = 24.dp,
-                fillColor = GlassPalette.GlassDeep,
+                fillColor = if (tab == PlayerDrawerTab.Comments && !commentsIsDark) Color(0xECF4F6FA) else GlassPalette.GlassDeep,
                 modifier = Modifier
                     .fillMaxHeight()
                     .width(420.dp)
@@ -2501,10 +2543,15 @@ private fun AerialPlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        BasicText(tab.label, style = GlassType.Title)
+                        BasicText(
+                            tab.label,
+                            style = GlassType.Title.copy(
+                                color = if (tab == PlayerDrawerTab.Comments && !commentsIsDark) Color(0xFF14181F) else GlassType.Title.color,
+                            ),
+                        )
                         GlassPillButton(
                             text = "關閉",
-                            onClick = { drawerTab = null },
+                            onClick = { setDrawerTab(null) },
                             modifier = Modifier
                                 .focusRequester(drawerCloseFocus)
                                 .focusProperties {
@@ -2519,7 +2566,7 @@ private fun AerialPlayerScreen(
                     val hasDrawerContent = when (tab) {
                         PlayerDrawerTab.Audio -> bundle?.audioOptions.orEmpty().isNotEmpty()
                         PlayerDrawerTab.Quality -> bundle?.videoOptions.orEmpty().any { allowDv || !it.isDolbyVision }
-                        PlayerDrawerTab.Speed -> true
+                        PlayerDrawerTab.Display -> true
                         PlayerDrawerTab.Season -> true
                         PlayerDrawerTab.Parts -> parts.size > 1 || bundle?.related.orEmpty().isNotEmpty()
                         PlayerDrawerTab.Comments -> true
@@ -2537,7 +2584,7 @@ private fun AerialPlayerScreen(
                                     text = label,
                                     selected = t == tab,
                                     accentColor = if (t == PlayerDrawerTab.Audio && isDolbyActive) GlassPalette.DolbyGold else GlassPalette.Accent,
-                                    onClick = { drawerTab = t },
+                                    onClick = { setDrawerTab(t) },
                                     modifier = Modifier
                                         .then(if (t == tab) Modifier.focusRequester(drawerTabFocus) else Modifier)
                                         .focusProperties {
@@ -2582,7 +2629,7 @@ private fun AerialPlayerScreen(
                                                 AerialPrefs.setPreferredAudioId(opt.id)
                                                 prepareMediaSource(exoPlayer, activeVideo, opt, bundle?.progressiveUrl, pos)
                                                 showToast("已切換音軌：${opt.labelHk}")
-                                                drawerTab = null
+                                                setDrawerTab(null)
                                             },
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -2636,7 +2683,7 @@ private fun AerialPlayerScreen(
                                             AerialPrefs.setPreferredQn(opt.qn)
                                             prepareMediaSource(exoPlayer, opt, activeAudio, bundle?.progressiveUrl, pos)
                                             showToast("已切換畫質：${opt.labelHk} ${opt.codecLabel}")
-                                            drawerTab = null
+                                            setDrawerTab(null)
                                         },
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2652,7 +2699,7 @@ private fun AerialPlayerScreen(
                             }
                         }
 
-                        PlayerDrawerTab.Speed -> {
+                        PlayerDrawerTab.Display -> {
                             val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
                             val resizeModes = listOf(
                                 AspectRatioFrameLayout.RESIZE_MODE_FIT to "自適應",
@@ -2683,67 +2730,46 @@ private fun AerialPlayerScreen(
                                         }
                                     }
                                 }
-                                item { BasicText("彈幕顯示設定", style = GlassType.Headline) }
-                                item {
-                                    val dmBtns = listOf(
-                                        Triple("半透明", kotlin.math.abs(dmOpacity - 0.5f) < 0.05f) {
-                                            dmOpacity = 0.5f
-                                            AerialPrefs.setDanmakuOpacity(activity, 0.5f)
-                                        },
-                                        Triple("標準", kotlin.math.abs(dmOpacity - 0.85f) < 0.05f) {
-                                            dmOpacity = 0.85f
-                                            AerialPrefs.setDanmakuOpacity(activity, 0.85f)
-                                        },
-                                        Triple("高亮", kotlin.math.abs(dmOpacity - 1.0f) < 0.05f) {
-                                            dmOpacity = 1.0f
-                                            AerialPrefs.setDanmakuOpacity(activity, 1.0f)
-                                        },
-                                        Triple("半屏", kotlin.math.abs(dmArea - 0.45f) < 0.05f) {
-                                            dmArea = 0.45f
-                                            AerialPrefs.setDanmakuArea(activity, 0.45f)
-                                        },
-                                        Triple("全屏", kotlin.math.abs(dmArea - 1.0f) < 0.05f) {
-                                            dmArea = 1.0f
-                                            AerialPrefs.setDanmakuArea(activity, 1.0f)
-                                        },
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        dmBtns.forEachIndexed { dIdx, (lbl, sel, act) ->
-                                            GlassPillButton(
-                                                text = lbl,
-                                                selected = sel,
-                                                accentColor = GlassPalette.BiliPink,
-                                                onClick = act,
-                                                modifier = Modifier.focusProperties {
-                                                    if (dIdx == 0) left = FocusRequester.Cancel
-                                                    if (dIdx == dmBtns.lastIndex) right = FocusRequester.Cancel
-                                                },
-                                            )
+                                if (!isOmni) {
+                                    item { BasicText("彈幕顯示設定", style = GlassType.Headline) }
+                                    item {
+                                        val dmBtns = listOf(
+                                            Triple("半透明", kotlin.math.abs(dmOpacity - 0.5f) < 0.05f) {
+                                                dmOpacity = 0.5f
+                                                AerialPrefs.setDanmakuOpacity(activity, 0.5f)
+                                            },
+                                            Triple("標準", kotlin.math.abs(dmOpacity - 0.85f) < 0.05f) {
+                                                dmOpacity = 0.85f
+                                                AerialPrefs.setDanmakuOpacity(activity, 0.85f)
+                                            },
+                                            Triple("高亮", kotlin.math.abs(dmOpacity - 1.0f) < 0.05f) {
+                                                dmOpacity = 1.0f
+                                                AerialPrefs.setDanmakuOpacity(activity, 1.0f)
+                                            },
+                                            Triple("半屏", kotlin.math.abs(dmArea - 0.45f) < 0.05f) {
+                                                dmArea = 0.45f
+                                                AerialPrefs.setDanmakuArea(activity, 0.45f)
+                                            },
+                                            Triple("全屏", kotlin.math.abs(dmArea - 1.0f) < 0.05f) {
+                                                dmArea = 1.0f
+                                                AerialPrefs.setDanmakuArea(activity, 1.0f)
+                                            },
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            dmBtns.forEachIndexed { dIdx, (lbl, sel, act) ->
+                                                GlassPillButton(
+                                                    text = lbl,
+                                                    selected = sel,
+                                                    accentColor = GlassPalette.Accent,
+                                                    onClick = act,
+                                                    modifier = Modifier.focusProperties {
+                                                        if (dIdx == 0) left = FocusRequester.Cancel
+                                                        if (dIdx == dmBtns.lastIndex) right = FocusRequester.Cancel
+                                                    },
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                                item { BasicText("播放倍速（WSOLA 浮點保真）", style = GlassType.Headline) }
-                                itemsIndexed(speeds) { sIdx, spd ->
-                                    val isCur = speed == spd
-                                    GlassPillButton(
-                                        text = "${spd}x",
-                                        trailingText = if (spd == 1.0f) "原速直通" else "保真變速",
-                                        selected = isCur,
-                                        accentColor = GlassPalette.Green,
-                                        onClick = {
-                                            speed = spd
-                                            exoPlayer.setPlaybackSpeed(spd)
-                                            showToast("播放倍速：${spd}x")
-                                            drawerTab = null
-                                        },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .focusProperties {
-                                                left = FocusRequester.Cancel
-                                                right = FocusRequester.Cancel
-                                                if (sIdx == speeds.lastIndex) down = FocusRequester.Cancel
-                                            },
-                                    )
                                 }
                             }
                         }
@@ -2771,7 +2797,7 @@ private fun AerialPlayerScreen(
                                                         right = FocusRequester.Cancel
                                                         down = FocusRequester.Cancel
                                                     },
-                                                onClick = { drawerTab = PlayerDrawerTab.Parts },
+                                                onClick = { setDrawerTab(PlayerDrawerTab.Parts) },
                                             )
                                         }
                                     }
@@ -2849,7 +2875,7 @@ private fun AerialPlayerScreen(
                                                 selected = isCur,
                                                 accentColor = Color(0xFFFF0033),
                                                 onClick = {
-                                                    drawerTab = null
+                                                    setDrawerTab(null)
                                                     loadOmniTarget(item, startPosSec = 0)
                                                 },
                                                 modifier = Modifier
@@ -2881,7 +2907,7 @@ private fun AerialPlayerScreen(
                                                 card = card,
                                                 modifier = if (ytPlItems.isEmpty() && idx == 0) Modifier.focusRequester(drawerFocus) else Modifier,
                                             ) {
-                                                drawerTab = null
+                                                setDrawerTab(null)
                                                 loadOmniTarget(item, startPosSec = 0)
                                             }
                                         }
@@ -2916,7 +2942,7 @@ private fun AerialPlayerScreen(
                                                         selected = isCur,
                                                         accentColor = Color(0xFFFF4D4F),
                                                         onClick = {
-                                                            drawerTab = null
+                                                            setDrawerTab(null)
                                                             loadOmniTarget(
                                                                 ep.copy(
                                                                     author = owner.ifBlank { ep.author },
@@ -3127,6 +3153,13 @@ private fun AerialPlayerScreen(
             subtitleOptions = compSubtitleOptions,
             subtitleFontSize = subtitleFontSize,
             subtitleHint = subtitleHint,
+            speed = speed,
+            audioStatus = AudioDspPolicy.statusText(
+                AerialPrefs.isHdmiPassthroughEnabled(activity) || decoderMode == DolbyDecoderMode.SYSTEM_MS12_ONLY,
+                AerialPrefs.getUpmixMode(activity),
+                speed,
+            ),
+            onSelectSpeed = { v -> applySpeed(v) },
             onSelectQuality = { id ->
                 if (!isOmni) {
                     val v = bundle?.videoOptions.orEmpty().firstOrNull { "${it.qn}_${it.codecLabel}" == id }
@@ -3144,7 +3177,7 @@ private fun AerialPlayerScreen(
                     loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = id)
                     showToast("切換清晰度")
                 }
-                showComprehensiveDrawer = false
+                activeDrawer = ActivePlayerDrawer.NONE
                 runCatching { comprehensiveBtnFocus.requestFocus() }
             },
             onSelectAudio = { id ->
@@ -3164,14 +3197,14 @@ private fun AerialPlayerScreen(
                     loadOmniTarget(cur, startPosSec = savedPos, qualityOverride = selectedOmniQuality, audioTrackOverride = id)
                     showToast("切換音軌")
                 }
-                showComprehensiveDrawer = false
+                activeDrawer = ActivePlayerDrawer.NONE
                 runCatching { comprehensiveBtnFocus.requestFocus() }
             },
             onSelectSubtitle = { id ->
                 val opt = if (id == null) null else subtitleOptions.firstOrNull { it.id == id }
                 loadSubtitleTrack(opt)
                 showToast(if (opt == null) "已關閉字幕" else "字幕：${opt.label}")
-                showComprehensiveDrawer = false
+                activeDrawer = ActivePlayerDrawer.NONE
                 runCatching { comprehensiveBtnFocus.requestFocus() }
             },
             onSelectSubtitleFontSize = { sz ->
@@ -3179,7 +3212,7 @@ private fun AerialPlayerScreen(
                 showToast("字幕字號：${sz.label}")
             },
             onClose = {
-                showComprehensiveDrawer = false
+                activeDrawer = ActivePlayerDrawer.NONE
                 runCatching { comprehensiveBtnFocus.requestFocus() }
             },
         )
@@ -3505,6 +3538,9 @@ private fun PlayerCommentsDrawerContent(
         }
     }
 
+    val isDark = LocalBiliGlassVisualConfig.current.m3Tonal.isDark
+    val fgPrimary = if (isDark) Color(0xFFF2F4F8) else Color(0xFF14181F)
+    val fgMuted = if (isDark) Color(0xCCCDD5E3) else Color(0x99384252)
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -3522,7 +3558,7 @@ private fun PlayerCommentsDrawerContent(
                     modifier = Modifier.focusProperties { up = drawerTabFocus },
                     onClick = { activeRoot = null },
                 )
-                BasicText("樓中樓回覆", style = GlassType.Headline.copy(color = Color(0xFFF2F4F8)))
+                BasicText("樓中樓回覆", style = GlassType.Headline.copy(color = fgPrimary))
             }
             LazyColumn(
                 modifier = Modifier.weight(1f),
@@ -3533,11 +3569,11 @@ private fun PlayerCommentsDrawerContent(
                 }
                 if (subLoading) {
                     item(contentType = "loading") {
-                        BasicText("正在載入回覆...", style = GlassType.Caption.copy(color = Color(0xCCCDD5E3)))
+                        BasicText("正在載入回覆...", style = GlassType.Caption.copy(color = fgMuted))
                     }
                 } else if (subReplies.isEmpty()) {
                     item(contentType = "empty") {
-                        BasicText("暫無更多回覆", style = GlassType.Caption.copy(color = Color(0xCCCDD5E3)))
+                        BasicText("暫無更多回覆", style = GlassType.Caption.copy(color = fgMuted))
                     }
                 } else {
                     itemsIndexed(
@@ -3565,13 +3601,13 @@ private fun PlayerCommentsDrawerContent(
                 )
             }
             if (!isOmni && aid <= 0L) {
-                BasicText("無法取得評論（缺少影片 AID）", style = GlassType.Callout.copy(color = Color(0xCCCDD5E3)))
+                BasicText("無法取得評論（缺少影片 AID）", style = GlassType.Callout.copy(color = fgMuted))
             } else if (items.isEmpty() && isLoading) {
-                BasicText("正在載入評論...", style = GlassType.Callout.copy(color = Color(0xCCCDD5E3)))
+                BasicText("正在載入評論...", style = GlassType.Callout.copy(color = fgMuted))
             } else if (items.isEmpty() && errorMsg != null) {
-                BasicText(errorMsg.orEmpty(), style = GlassType.Callout.copy(color = Color(0xCCCDD5E3)))
+                BasicText(errorMsg.orEmpty(), style = GlassType.Callout.copy(color = fgMuted))
             } else if (items.isEmpty()) {
-                BasicText("暫無評論", style = GlassType.Callout.copy(color = Color(0xCCCDD5E3)))
+                BasicText("暫無評論", style = GlassType.Callout.copy(color = fgMuted))
             } else {
                 LazyColumn(
                     modifier = Modifier.weight(1f),
@@ -3611,6 +3647,12 @@ private fun PlayerCommentCard(
         if (ts.isNotEmpty()) append(" · $ts")
         if (item.location.isNotBlank()) append(" · ${item.location}")
     }
+    val isDark = LocalBiliGlassVisualConfig.current.m3Tonal.isDark
+    val fgPrimary = if (isDark) Color(0xFFF2F4F8) else Color(0xFF14181F)
+    val fgMuted = if (isDark) Color(0xCCCDD5E3) else Color(0x99384252)
+    val fgSubtle = if (isDark) Color(0x99B8C2D4) else Color(0x804A5568)
+    val cardBgRoot = if (isDark) Color(0xCC1E2430) else Color(0xE8E6EBF2)
+    val cardBgNormal = if (isDark) Color(0xB8141720) else Color(0xDCF7F9FC)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -3618,8 +3660,8 @@ private fun PlayerCommentCard(
             .background(
                 when {
                     focused -> GlassPalette.Accent.copy(alpha = 0.24f)
-                    isRoot -> Color(0xCC1E2430)
-                    else -> Color(0xB8141720)
+                    isRoot -> cardBgRoot
+                    else -> cardBgNormal
                 },
             )
             .focusable(interactionSource = interaction)
@@ -3639,13 +3681,13 @@ private fun PlayerCommentCard(
     ) {
         BasicText(
             text = metaLine,
-            style = GlassType.Caption.copy(color = Color(0xCCCDD5E3)),
+            style = GlassType.Caption.copy(color = fgMuted),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
         BasicText(
             text = item.message,
-            style = GlassType.Body.copy(color = Color(0xFFF2F4F8)),
+            style = GlassType.Body.copy(color = fgPrimary),
             softWrap = true,
         )
         BasicText(
@@ -3653,7 +3695,7 @@ private fun PlayerCommentCard(
                 append("讚 ${item.like}")
                 if (item.rcount > 0) append(" · ${item.rcount} 條回覆 ›")
             },
-            style = GlassType.Caption.copy(color = if (focused) GlassPalette.Accent else Color(0x99B8C2D4)),
+            style = GlassType.Caption.copy(color = if (focused) GlassPalette.Accent else fgSubtle),
         )
     }
 }

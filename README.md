@@ -65,7 +65,12 @@
 
 ---
 
+<<<<<<< HEAD
 ## 📄 第三方開源聲明
 本專案使用之第三方函式庫、元件與相關授權條款詳見 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 
 ---
+=======
+## 📜 第三方開源聲明
+本專案使用的第三方開源元件與授權條款詳見 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+>>>>>>> d4c196f (feat: GlassTV v2.0 — native GuoDuo/MyDV providers, YouTube fixes, slim Go Core, 4-choose-N platforms)

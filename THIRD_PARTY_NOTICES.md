@@ -12,7 +12,8 @@
 | **Inter Font** (`inter.ttf`) | SIL Open Font License 1.1 (OFL-1.1) | Variable UI & display typeface bundled in `app/src/main/res/font/inter.ttf`. |
 | **[margbug01/MyDouyin](https://github.com/margbug01/MyDouyin)** | Apache-2.0 | Modified and ported into the trimmed 3-platform Go Core (`tvcore_go/` & JNI `libmydouyin_core.so` via `CoreBridge`) powering YouTube, Douyin, and Hongguo playback and API proxying in `OMNI_CORE` mode. |
 | **[mytv-android/myDV](https://github.com/mytv-android/myDV)** | GPL-3.0 | UI/UX and TV remote interaction reference for 9:16 vertical short-video immersive feed playback. |
-| **[81199000/GuoDuo-TV](https://github.com/81199000/GuoDuo-TV)** | GPL-3.0 | UI/UX layout reference for short-drama theater browsing, Hero Banner, and 100-episode segmented grids. |
+| **[81199000/GuoDuo-TV](https://github.com/81199000/GuoDuo-TV)** / **GuoDuo-Android** | GPL-3.0 | UI/UX layout reference for short-drama theater browsing, Hero Banner, and 100-episode segmented grids, plus native Hongguo provider (`GuoDuoProvider.kt`) and dual-ABI `liblvguo_core.so` (`ink.pengfei.lvguo.core.CoreBridge`). |
+| **[yangyu2004/myDV](https://github.com/yangyu2004/myDV)** | Open Source (Reference) | Pure-Kotlin Douyin client protocol reference (`MyDvProvider.kt`: SM3 / `a_bogus` signing, guest bootstrap, feed/search/author/comments). |
 | **[Amor5207/douyin-tv](https://github.com/Amor5207/douyin-tv)** | GPL-3.0 | UI/UX reference for 9:16 vertical short-video right-side slide-in comment drawer and TV D-Pad interactions. |
 | **[ygtec-org/douyin-tv](https://github.com/ygtec-org/douyin-tv)** | MIT | UI/UX and playback overlay reference for Android TV vertical short-video browsing. |
 

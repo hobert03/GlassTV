@@ -334,11 +334,16 @@ fun HomeFeedPage(
 
     var lastOmniLoadKey by remember(activePlatformId) { mutableStateOf("") }
 
-    LaunchedEffect(activePlatformId, omniReady) {
+    val activeLangTag = AerialPrefs.getAppLanguage(context)
+    LaunchedEffect(activePlatformId, omniReady, activeLangTag) {
         if (isBili || !omniReady) return@LaunchedEffect
         val rawChs = runCatching { omniClient.getChannels(activePlatformId) }.getOrDefault(emptyList())
-        // Merge Hongguo "追劇" (track) into "我的" page rather than showing it as a top feed tab.
-        val chs = if (activePlatformId == "hongguo") rawChs.filterNot { it.id == "track" } else rawChs
+        // Merge Hongguo "追劇" (track) and YouTube "媒體庫" (library) into "我的" page rather than top feed tabs.
+        val chs = when (activePlatformId) {
+            "hongguo" -> rawChs.filterNot { it.id == "track" }
+            "youtube" -> rawChs.filterNot { it.id == "library" }
+            else -> rawChs
+        }
         omniChannels = chs
         omniCatIndex = 0
         lastOmniLoadKey = "${activePlatformId}:0"
@@ -2471,7 +2476,7 @@ fun OmniSearchPage(
         }
         scope.launch {
             runCatching {
-                if (!omniReady) {
+                if (platformId == "youtube" && !omniReady) {
                     val cfg = withContext(Dispatchers.IO) { OmniCoreManager.ensureStarted(context) }
                     if (cfg == null || cfg.error.isNotBlank()) {
                         throw IllegalStateException(cfg?.error ?: "聚合核心尚未就緒")
@@ -2650,7 +2655,7 @@ fun OmniMinePage(
     var ytLibError by remember(platformId, ytSelectedSection) { mutableStateOf<String?>(null) }
 
     fun loadYtLibrary(section: String, reset: Boolean) {
-        if (platformId != "youtube" || !OmniCoreManager.isLoaded()) return
+        if (platformId != "youtube" || !AerialPrefs.isYouTubeEnabled(context) || !OmniCoreManager.isLoaded()) return
         if (ytLibLoading) return
         if (!reset && ytLibCursor.isBlank()) return
         val cursor = if (reset) "" else ytLibCursor
@@ -2676,26 +2681,27 @@ fun OmniMinePage(
     LaunchedEffect(platformId) {
         watchHistory = OmniHistoryStore.listWatch(context, platformId)
         historySynced = false
-        if (OmniCoreManager.isLoaded()) {
-            val st = runCatching { client.getAuthStatus()[platformId] }.getOrNull()
-            authStatus = st
-            if (st?.signedIn == true) {
-                runCatching { client.getHubHistory(60) }
-                    .onSuccess { cloud ->
-                        val sameMode = cloud.filter { it.source == platformId }
-                        watchHistory = OmniHistoryStore.mergeWithCloud(context, platformId, sameMode)
-                        historySynced = true
-                    }
-            }
-            if (platformId == "hongguo") {
-                runCatching { client.getHongguoTrack("favorites") }
-                    .onSuccess { favs -> hongguoFavorites = favs }
-            }
+        if (platformId == "youtube" && (!AerialPrefs.isYouTubeEnabled(context) || !OmniCoreManager.isLoaded())) {
+            return@LaunchedEffect
+        }
+        val st = runCatching { client.getAuthStatus()[platformId] }.getOrNull()
+        authStatus = st
+        if (st?.signedIn == true) {
+            runCatching { client.getHubHistory(60) }
+                .onSuccess { cloud ->
+                    val sameMode = cloud.filter { it.source == platformId }
+                    watchHistory = OmniHistoryStore.mergeWithCloud(context, platformId, sameMode)
+                    historySynced = true
+                }
+        }
+        if (platformId == "hongguo") {
+            runCatching { client.getHongguoTrack("favorites") }
+                .onSuccess { favs -> hongguoFavorites = favs }
         }
     }
 
     LaunchedEffect(platformId, ytSelectedSection, authStatus?.signedIn) {
-        if (platformId == "youtube" && authStatus?.signedIn == true && OmniCoreManager.isLoaded()) {
+        if (platformId == "youtube" && authStatus?.signedIn == true && AerialPrefs.isYouTubeEnabled(context) && OmniCoreManager.isLoaded()) {
             loadYtLibrary(ytSelectedSection, reset = true)
         }
     }

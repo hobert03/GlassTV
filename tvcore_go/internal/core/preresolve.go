@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"douyin/internal/hg"
 	"douyin/internal/netproxy"
 )
 
@@ -47,10 +46,6 @@ type PreResolveEntry struct {
 	Cached        bool              `json:"cached"`
 	ResolvedAt    time.Time         `json:"resolvedAt"`
 	ExpiresAt     time.Time         `json:"expiresAt"`
-
-	// hgPlayback keeps the resolved Hongguo playback metadata (no media buffer)
-	// so Play() can skip a duplicate ResolvePlayback round-trip while fresh.
-	hgPlayback *hg.Playback
 }
 
 type preResolveCache struct {

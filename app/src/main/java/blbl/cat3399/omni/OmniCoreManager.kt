@@ -5,7 +5,6 @@ import android.content.Context
 import android.os.Build
 import blbl.cat3399.BuildConfig
 import blbl.cat3399.aerial.ui.AerialPrefs
-import blbl.cat3399.aerial.ui.CoreMode
 import blbl.cat3399.core.log.AppLog
 import dev.margbug.mydouyin.tv.core.CoreBridge
 import kotlinx.coroutines.CoroutineScope
@@ -43,15 +42,16 @@ object OmniCoreManager {
     fun getConfig(): OmniCoreConfig? = cachedConfig
 
     fun ensureStarted(context: Context): OmniCoreConfig? {
-        // Double guard: refuse to load or start when not permanently locked to OMNI_CORE.
-        if (AerialPrefs.getLockedCoreMode(context) != CoreMode.OMNI_CORE) {
+        // Strict on-demand guard: only load Go Core when YouTube is enabled.
+        // Bilibili / Douyin / Hongguo run natively with zero Go Core overhead.
+        if (!AerialPrefs.isYouTubeEnabled(context)) {
             return null
         }
 
         cachedConfig?.let { if (started && it.error.isBlank()) return it }
 
         synchronized(lock) {
-            if (AerialPrefs.getLockedCoreMode(context) != CoreMode.OMNI_CORE) {
+            if (!AerialPrefs.isYouTubeEnabled(context)) {
                 return null
             }
             cachedConfig?.let { if (started && it.error.isBlank()) return it }
@@ -124,7 +124,7 @@ object OmniCoreManager {
      * actually needs it, avoiding WebView RAM/CPU overhead during Douyin/Hongguo browsing.
      */
     fun ensureWebViewBridge(context: Context) {
-        if (AerialPrefs.getLockedCoreMode(context) != CoreMode.OMNI_CORE) return
+        if (!AerialPrefs.isYouTubeEnabled(context)) return
         val cfg = cachedConfig ?: return
         if (!started || cfg.error.isNotBlank() || cfg.apiBaseUrl.isBlank()) return
         OmniWebViewBridge.start(context.applicationContext, cfg)

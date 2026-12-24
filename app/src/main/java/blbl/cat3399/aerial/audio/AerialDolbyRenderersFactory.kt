@@ -137,7 +137,9 @@ class AerialDolbyRenderersFactory(
         out: ArrayList<Renderer>,
     ) {
         val ffmpegAvailable = isFfmpegEac3Available()
-        if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER && ffmpegAvailable) {
+        // Passthrough needs the MediaCodec renderer first; FFmpeg only decodes to PCM.
+        val preferFfmpeg = extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER && !passthroughAllowed(context)
+        if (preferFfmpeg && ffmpegAvailable) {
             out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
             AppLog.i("AerialDolby", "Added FfmpegAudioRenderer (PREFER) ffmpeg=${FfmpegLibrary.getVersion()}")
         }
@@ -153,7 +155,7 @@ class AerialDolbyRenderersFactory(
         )
         // Always register FFmpeg behind MediaCodec when not PREFER so E-AC-3 JOC seamlessly
         // falls back to software decode if system MediaCodec fails init or passthrough is unavailable.
-        if (extensionRendererMode != EXTENSION_RENDERER_MODE_PREFER && ffmpegAvailable) {
+        if (!preferFfmpeg && ffmpegAvailable) {
             out.add(FfmpegAudioRenderer(eventHandler, eventListener, audioSink))
             AppLog.i("AerialDolby", "Added FfmpegAudioRenderer (FALLBACK) ffmpeg=${FfmpegLibrary.getVersion()}")
         }
@@ -166,12 +168,12 @@ class AerialDolbyRenderersFactory(
     ): AudioSink {
         val profile = ChipsetProfile.probe(context, forceRefresh = true)
         val supportsJocPassthrough = supportsEac3JocPassthrough(context)
-        val allowPassthrough = decoderMode == DolbyDecoderMode.SYSTEM_MS12_ONLY &&
-            profile.hasMultichannelHdmi &&
-            supportsJocPassthrough
+        val allowPassthrough = passthroughAllowed(context)
+        val upmix = AerialPrefs.getUpmixMode(context)
         // Only bypass stereo downmix / PCM capabilities when device explicitly reports
         // ENCODING_E_AC3_JOC AND passthrough mode is active; otherwise decode to clean PCM.
-        val needStereoDownmix = !allowPassthrough
+        // Up-mix wants the 2.0 source untouched, so the stereo downmix is skipped when it is on.
+        val needStereoDownmix = !allowPassthrough && upmix == AudioDspPolicy.UPMIX_OFF
         val downmix = StereoDownmixAudioProcessor()
 
         val builder = DefaultAudioSink.Builder(context)
@@ -182,11 +184,19 @@ class AerialDolbyRenderersFactory(
 
         if (enableWsola && !allowPassthrough) {
             val tempo = TempoAudioProcessor()
-            val processors: Array<AudioProcessor> =
-                if (needStereoDownmix) arrayOf(downmix, tempo) else arrayOf(tempo)
+            val processors: Array<AudioProcessor> = buildList<AudioProcessor> {
+                if (needStereoDownmix) add(downmix)
+                add(tempo)
+                if (upmix != AudioDspPolicy.UPMIX_OFF) add(UpmixAudioProcessor(upmix))
+            }.toTypedArray()
             builder.setAudioProcessorChain(TempoAudioProcessorChain(processors, tempo))
-        } else if (needStereoDownmix) {
-            builder.setAudioProcessors(arrayOf(downmix))
+        } else if (needStereoDownmix || upmix != AudioDspPolicy.UPMIX_OFF) {
+            builder.setAudioProcessors(
+                buildList<AudioProcessor> {
+                    if (needStereoDownmix) add(downmix)
+                    if (upmix != AudioDspPolicy.UPMIX_OFF) add(UpmixAudioProcessor(upmix))
+                }.toTypedArray(),
+            )
         }
 
         if (!allowPassthrough) {
@@ -197,6 +207,13 @@ class AerialDolbyRenderersFactory(
             "AudioSink mode=$decoderMode hdmiMulti=${profile.hasMultichannelHdmi} jocPassthrough=$supportsJocPassthrough allowPassthrough=$allowPassthrough",
         )
         return builder.build()
+    }
+
+    /** Passthrough = (system-MS12 mode or HDMI passthrough pref) + capable HDMI sink, minus DSP conflicts. */
+    private fun passthroughAllowed(context: Context): Boolean {
+        val wanted = decoderMode == DolbyDecoderMode.SYSTEM_MS12_ONLY || AerialPrefs.isHdmiPassthroughEnabled(context)
+        if (!wanted || AudioDspPolicy.forcePcm || AerialPrefs.getUpmixMode(context) != AudioDspPolicy.UPMIX_OFF) return false
+        return ChipsetProfile.probe(context, forceRefresh = false).hasMultichannelHdmi && supportsEac3JocPassthrough(context)
     }
 
     companion object {

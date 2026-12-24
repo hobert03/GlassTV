@@ -5,6 +5,7 @@ package yt
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -154,10 +155,45 @@ type AudioTrack struct {
 // Res is the format's resolution as a quality picker names it (1080 for
 // 1080p): the short side, so a vertical Short at 1080x1920 is 1080, not 1920.
 func (f Format) Res() int {
-	if f.Width > 0 && f.Width < f.Height {
-		return f.Width
+	return NormalizeRes(f.Width, f.Height)
+}
+
+var stdTiers = []int{4320, 2160, 1440, 1080, 720, 480, 360, 240, 144}
+
+// NormalizeRes maps a frame size to its equivalent 16:9 standard tier, so
+// 16:10 / 19.5:9 / 21:9 and vertical videos never get odd labels.
+func NormalizeRes(w, h int) int {
+	if w <= 0 || h <= 0 {
+		return max(h, 0)
 	}
-	return f.Height
+	lo, hi := min(w, h), max(w, h)
+	eff := max(lo, int(math.Round(float64(hi)*9/16)))
+	for _, t := range stdTiers {
+		if eff*10 >= t*9 {
+			return t
+		}
+	}
+	return stdTiers[len(stdTiers)-1]
+}
+
+// NativeQualityLabel returns YouTube's own qualityLabel (e.g. 1080p60) of the
+// best format at tier res when it names a standard tier, else "".
+func NativeQualityLabel(formats []Format, res int) string {
+	best, bestFPS := "", -1
+	for _, f := range formats {
+		if !f.IsVideo || f.QualityLabel == "" || f.Res() != res || f.FPS <= bestFPS {
+			continue
+		}
+		n, _ := strconv.Atoi(strings.TrimRight(strings.SplitN(f.QualityLabel, "p", 2)[0], " "))
+		std := false
+		for _, t := range stdTiers {
+			std = std || n == t
+		}
+		if std {
+			best, bestFPS = f.QualityLabel, f.FPS
+		}
+	}
+	return best
 }
 
 // Chapter marks one timeline section on a video.

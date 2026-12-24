@@ -21,12 +21,10 @@ android {
         applicationId = "blbl.cat3399.glasstv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 5
+        versionName = "2.0"
 
-        ndk {
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
-        }
+        resourceConfigurations += listOf("zh-rHK", "zh-rTW", "zh-rCN", "en")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -54,6 +52,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
         }
     }
 
@@ -130,6 +137,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.8.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.8.1")
     implementation("androidx.media3:media3-ui:1.8.1")
+    implementation("androidx.media3:media3-effect:1.8.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.8.1")
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.8.0+1")
 

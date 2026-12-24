@@ -4,7 +4,6 @@ go 1.27.3
 
 require (
 	github.com/MoeForge/moejs v0.1.1
-	github.com/andybalholm/brotli v1.3.0
 	github.com/beilunyang/openhongguo v0.4.1
 	github.com/coder/websocket v1.8.15
 	github.com/ebitengine/purego v0.11.1
@@ -14,12 +13,12 @@ require (
 	golang.org/x/image v0.46.0
 	golang.org/x/net v0.59.0
 	golang.org/x/sys v0.48.0
-	golang.org/x/text v0.43.0
 )
 
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.3 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
+	golang.org/x/text v0.43.0 // indirect
 )
 
 // Temporary: upstream PR #25 (keep x-medusa on /novel/player/video_model/v1/,

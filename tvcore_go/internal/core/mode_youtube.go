@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,10 @@ const (
 	ytSeenVideoCap      = 1000
 	ytChannelSpreadWin  = 6
 	ytHomeMaxChainPages = 3
+	ytHomeMinItems      = 6
 	ytHomeCacheTTL      = 5 * time.Minute
+	ytWatchCacheTTL     = 8 * time.Minute
+	ytWatchCacheMax     = 20
 	ytTrackingCap       = 64
 	ytAuthHydrateBudget = 4 * time.Second
 )
@@ -208,6 +212,11 @@ func spreadByChannelAndShorts(vs []yt.Video, window int) []yt.Video {
 	return out
 }
 
+type cachedWatch struct {
+	ws       *yt.WatchSession
+	cachedAt time.Time
+}
+
 // ytMode is MyYouTube: yt's InnerTube client, signing through ytSigner.
 type ytMode struct {
 	base
@@ -223,6 +232,7 @@ type ytMode struct {
 	devCodes     map[string]string              // QR session → device code
 	comments     map[string]string              // video → its comments' first token
 	tracking     map[string]yt.PlaybackTracking // video → /player playbackTracking URLs
+	watchCache   map[string]cachedWatch         // video → short-lived streamingData cache
 	homeCache    []MediaCard                    // cached initial home page
 	homeNext     string                         // cached initial home continuation
 	homeCachedAt time.Time
@@ -244,10 +254,11 @@ func newYTMode(e *env) (adapter, error) {
 	return &ytMode{
 		e: e, svc: svc, sign: newYTSigner(e, svc),
 		allowAV1: av1, preferH264: !av1,
-		seen:     newSeenVideoSet(ytSeenVideoCap),
-		devCodes: map[string]string{},
-		comments: map[string]string{},
-		tracking: map[string]yt.PlaybackTracking{},
+		seen:       newSeenVideoSet(ytSeenVideoCap),
+		devCodes:   map[string]string{},
+		comments:   map[string]string{},
+		tracking:   map[string]yt.PlaybackTracking{},
+		watchCache: map[string]cachedWatch{},
 	}, nil
 }
 
@@ -263,7 +274,7 @@ func (m *ytMode) SetLocale(code string) (yt.LocaleProfile, error) {
 }
 
 // ClearHomeCache drops the in-memory home recommendation cache, continuation
-// cursor, and seenVideoIds session dedup set.
+// cursor, watch streamingData cache, and seenVideoIds session dedup set.
 func (m *ytMode) ClearHomeCache() {
 	if m.seen != nil {
 		m.seen.Clear()
@@ -274,7 +285,67 @@ func (m *ytMode) ClearHomeCache() {
 	m.homeCachedAt = time.Time{}
 	m.homeLocale = ""
 	m.lastHomeCont = ""
+	clear(m.watchCache)
 	m.mu.Unlock()
+	debug.FreeOSMemory()
+}
+
+func (m *ytMode) getCachedWatch(id string) (*yt.WatchSession, bool) {
+	if id == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cw, ok := m.watchCache[id]
+	if !ok {
+		return nil, false
+	}
+	if time.Since(cw.cachedAt) > ytWatchCacheTTL || cw.ws == nil {
+		delete(m.watchCache, id)
+		return nil, false
+	}
+	return cw.ws, true
+}
+
+func (m *ytMode) putCachedWatch(id string, ws *yt.WatchSession) {
+	if id == "" || ws == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.watchCache == nil {
+		m.watchCache = map[string]cachedWatch{}
+	}
+	if len(m.watchCache) >= ytWatchCacheMax {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range m.watchCache {
+			if oldestKey == "" || v.cachedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.cachedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(m.watchCache, oldestKey)
+		}
+	}
+	m.watchCache[id] = cachedWatch{ws: ws, cachedAt: time.Now()}
+}
+
+func isBotVerificationReason(raw string) bool {
+	reason := strings.ToLower(strings.TrimSpace(raw))
+	if reason == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"bot", "captcha", "verify", "verification", "unusual traffic",
+		"机器人", "機器人", "验证", "驗證", "人机", "人機", "異常流量", "异常流量",
+	} {
+		if strings.Contains(reason, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *ytMode) Info(context.Context) ModeInfo {
@@ -331,7 +402,6 @@ var ytChannels = []ChannelTab{
 	{ID: "courses", Title: "课程", Kind: "grid"},
 	{ID: "sports", Title: "体育", Kind: "grid"},
 	{ID: "live", Title: "直播", Kind: "live"},
-	{ID: "library", Title: "媒体库", Kind: "mine"},
 }
 
 // ytTopics maps a topic channel to its YouTube channel (yt.ExploreChannels).
@@ -364,6 +434,9 @@ func (m *ytMode) Channels(context.Context) ([]ChannelTab, error) { return ytChan
 func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, ytTimeout)
 	defer cancel()
+	if cid, ok := strings.CutPrefix(q.Channel, "author:"); ok {
+		return m.authorFeed(ctx, strings.TrimSpace(cid), q.Cursor)
+	}
 	var fetch func(context.Context, string) (yt.FeedPage, error)
 	switch ch := q.Channel; ch {
 	case "", "home":
@@ -390,6 +463,36 @@ func (m *ytMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		return FeedPage{}, m.err(err)
 	}
 	return FeedPage{Items: m.cards(p.Items), NextCursor: p.Continuation, HasMore: p.Continuation != ""}, nil
+}
+
+// authorFeed is a creator's page: a hero card (name, avatar, banner, subscribers)
+// and the Videos tab, via InnerTube browse on the channel's browseId.
+func (m *ytMode) authorFeed(ctx context.Context, channelID, cursor string) (FeedPage, error) {
+	if channelID == "" {
+		return FeedPage{}, errBadRequest("缺少频道 ID")
+	}
+	info, err := m.svc.Channel(ctx, channelID, cursor)
+	if err != nil {
+		return FeedPage{}, m.err(err)
+	}
+	p := FeedPage{Items: m.cards(info.Videos), NextCursor: info.Continuation, HasMore: info.Continuation != ""}
+	if p.Items == nil {
+		p.Items = []MediaCard{}
+	}
+	if cursor == "" {
+		hero := MediaCard{
+			Source: ModeYouTube, ID: "user:" + channelID, Title: info.Name, Subtitle: info.SubCountText,
+			Author: info.Name, AuthorID: channelID, Cover: m.e.ImageURL(ModeYouTube, info.Avatar),
+			CoverFormat: "auto", Aspect: Aspect3x4,
+			Extra: map[string]any{
+				"kind": "user", "handle": info.Handle, "signature": info.Description,
+				"followersText": info.SubCountText, "banner": m.e.ImageURL(ModeYouTube, info.Banner),
+				"followed": info.Subscribed,
+			},
+		}
+		p.Hero = &hero
+	}
+	return p, nil
 }
 
 // homeFeed fetches YouTube home recommendations with:
@@ -443,7 +546,7 @@ func (m *ytMode) homeFeed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		nextCont = strings.TrimSpace(p.Continuation)
 		fresh := m.seen.FilterNew(p.Items)
 		collected = append(collected, fresh...)
-		if len(collected) > 0 || nextCont == "" {
+		if len(collected) >= ytHomeMinItems || nextCont == "" {
 			break
 		}
 	}
@@ -796,28 +899,36 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	if id == "" {
 		id = req.ID
 	}
-	wctx, cancel := context.WithTimeout(ctx, ytTimeout)
-	ws, err := m.svc.Watch(wctx, id)
-	cancel()
-	if err != nil {
-		return PlaySession{}, m.err(err)
-	}
-	if ws.VideoID == "" {
-		ws.VideoID = id
+	ws, fromCache := m.getCachedWatch(id)
+	if !fromCache {
+		wctx, cancel := context.WithTimeout(ctx, ytTimeout)
+		var err error
+		ws, err = m.svc.Watch(wctx, id)
+		cancel()
+		if err != nil {
+			return PlaySession{}, m.err(err)
+		}
+		if ws.VideoID == "" {
+			ws.VideoID = id
+		}
+		if ws.PlayabilityErr == "" && ((ws.IsLive && ws.HLSManifestURL != "") || (ws.ServerABRURL != "" && len(ws.UstreamerConfig) > 0)) {
+			m.putCachedWatch(id, ws)
+		}
 	}
 	if ws.PlayabilityErr != "" {
+		if isBotVerificationReason(ws.PlayabilityErr) {
+			return PlaySession{}, &Error{Status: http.StatusForbidden, Code: "youtube_verification", Action: ActionProxy,
+				Message: "YouTube 觸發人機驗證，請更換代理節點或稍後重試（重複掃碼登入無法解除此驗證）。"}
+		}
 		if ws.NeedSignIn {
-			reason := strings.ToLower(ws.PlayabilityErr)
-			if strings.Contains(reason, "bot") || strings.Contains(reason, "机器人") || strings.Contains(reason, "機器人") {
-				return PlaySession{}, &Error{Status: http.StatusForbidden, Code: "youtube_verification", Action: ActionProxy,
-					Message: "YouTube 要求验证当前网络。请换一个代理节点后重试，重复扫码登录无法完成此验证。"}
-			}
 			if m.svc.HasSession() {
-				return PlaySession{}, ErrUnsupported("YouTube 网页播放器限制了此视频：" + ws.PlayabilityErr)
+				return PlaySession{}, &Error{Status: http.StatusForbidden, Code: "youtube_restricted", Action: ActionRetry,
+					Message: "YouTube 網頁播放器限制了此影片：" + ws.PlayabilityErr}
 			}
 			return PlaySession{}, ErrNeedLogin("YouTube 提示：" + ws.PlayabilityErr)
 		}
-		return PlaySession{}, ErrUnsupported("YouTube 提示：" + ws.PlayabilityErr)
+		return PlaySession{}, &Error{Status: http.StatusForbidden, Code: "youtube_unavailable", Action: ActionNone,
+			Message: "YouTube 提示：" + ws.PlayabilityErr}
 	}
 	d := ws.Detail
 	playlistID := firstNonEmptyString(req.PlaylistID, stringExtra(req.Extra, "playlistId"))
@@ -892,7 +1003,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 		s.IsVertical = vf.Height > vf.Width
 	}
 	for _, h := range yt.AvailableHeights(ws.Formats, m.allowAV1) {
-		s.Qualities = append(s.Qualities, Quality{ID: strconv.Itoa(h), Label: yt.QualityLabel(h, 0), Active: h == vf.Res()})
+		s.Qualities = append(s.Qualities, Quality{ID: strconv.Itoa(h), Label: firstNonEmptyString(yt.NativeQualityLabel(ws.Formats, h), yt.QualityLabel(h, 0)), Active: h == vf.Res()})
 	}
 	m.populateAudioTracks(&s, ws.Formats, af)
 	s.Subtitles = m.subtitles(scope, ws.Subtitles)
@@ -1320,5 +1431,6 @@ func (m *ytMode) Trim() {
 	m.mu.Lock()
 	clear(m.comments)
 	clear(m.tracking)
+	clear(m.watchCache)
 	m.mu.Unlock()
 }

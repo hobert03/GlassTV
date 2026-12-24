@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +53,7 @@ enum class ComprehensiveTab(val label: String) {
     QUALITY("清晰度"),
     AUDIO("音質"),
     SUBTITLE("字幕"),
+    SPEED("倍速"),
 }
 
 data class DrawerOptionItem(
@@ -62,8 +64,8 @@ data class DrawerOptionItem(
 )
 
 /**
- * Zero-GPU-blur 3-tab right-side drawer ("綜合") for 16:9 playback:
- * Tabs: 清晰度 / 音質 / 字幕
+ * Zero-GPU-blur 4-tab right-side drawer ("綜合") for 16:9 playback:
+ * Tabs: 清晰度 / 音質 / 字幕 / 倍速
  * - D-Pad LEFT/RIGHT switches tabs
  * - D-Pad UP/DOWN navigates options
  * - BACK closes drawer and restores focus to the "綜合" button
@@ -76,6 +78,9 @@ fun MediaComprehensiveDrawer(
     subtitleOptions: List<DrawerOptionItem>,
     subtitleFontSize: SubtitleFontSize,
     subtitleHint: String?,
+    speed: Float,
+    audioStatus: String?,
+    onSelectSpeed: (Float) -> Unit,
     onSelectQuality: (String) -> Unit,
     onSelectAudio: (String) -> Unit,
     onSelectSubtitle: (String?) -> Unit,
@@ -87,12 +92,16 @@ fun MediaComprehensiveDrawer(
     val tabs = ComprehensiveTab.entries
     var tabIdx by remember { mutableIntStateOf(0) }
     val firstOptionFocus = remember { FocusRequester() }
+    val drawerRootFocus = remember { FocusRequester() }
     val openedAtMs = remember(visible) { SystemClock.uptimeMillis() }
 
     LaunchedEffect(visible, tabIdx) {
         if (visible) {
             delay(80L)
-            runCatching { firstOptionFocus.requestFocus() }
+            val focused = runCatching { firstOptionFocus.requestFocus(); true }.getOrDefault(false)
+            if (!focused) {
+                runCatching { drawerRootFocus.requestFocus() }
+            }
         }
     }
 
@@ -126,6 +135,8 @@ fun MediaComprehensiveDrawer(
                     .background(Color(0xF2121318))
                     .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
                     .padding(18.dp)
+                    .focusRequester(drawerRootFocus)
+                    .focusable()
                     .onPreviewKeyEvent { keyEv ->
                         val ev = keyEv.nativeKeyEvent
                         if (ev.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
@@ -167,7 +178,7 @@ fun MediaComprehensiveDrawer(
                     )
                 }
 
-                // 3-tab header
+                // 4-tab header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -220,6 +231,9 @@ fun MediaComprehensiveDrawer(
                             }
                         }
                         ComprehensiveTab.AUDIO -> {
+                            if (!audioStatus.isNullOrBlank()) {
+                                item(key = "audio_status") { EmptyDrawerHint(audioStatus) }
+                            }
                             if (audioOptions.isEmpty()) {
                                 item {
                                     EmptyDrawerHint("目前串流無可切換音質／音軌")
@@ -232,6 +246,23 @@ fun MediaComprehensiveDrawer(
                                         onClick = { onSelectAudio(opt.id) },
                                     )
                                 }
+                            }
+                        }
+                        ComprehensiveTab.SPEED -> {
+                            itemsIndexed(DRAWER_SPEEDS, key = { _, v -> "spd_$v" }) { idx, v ->
+                                DrawerOptionRow(
+                                    item = DrawerOptionItem(
+                                        id = v.toString(),
+                                        label = "${v}x",
+                                        subtitle = if (v == 1.0f) "原速直通" else "保真變速",
+                                        selected = v == speed,
+                                    ),
+                                    modifier = if (idx == 0) Modifier.focusRequester(firstOptionFocus) else Modifier,
+                                    onClick = { onSelectSpeed(v) },
+                                )
+                            }
+                            if (!audioStatus.isNullOrBlank()) {
+                                item(key = "speed_status") { EmptyDrawerHint(audioStatus) }
                             }
                         }
                         ComprehensiveTab.SUBTITLE -> {
@@ -321,6 +352,8 @@ fun MediaComprehensiveDrawer(
         }
     }
 }
+
+private val DRAWER_SPEEDS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
 @Composable
 private fun DrawerOptionRow(
