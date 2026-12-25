@@ -61,7 +61,7 @@
 
 歡迎加入 GlassTV 官方 Telegram 頻道與交流群組，獲取最新發版通知、測試版資訊或回報實機問題：
 
-- **📢 更新公告頻道**：[加入 Telegram 頻道](https://t.me/hobet03_biliglass)（推送正式版發佈通知、更新日誌與重要公告）
+- **📢 更新公告頻道**：[加入 Telegram 頻道](https://t.me/hobert03_biliglass)（推送正式版發佈通知、更新日誌與重要公告）
 - **👥 用戶交流群組**：[加入 Telegram 群組](https://t.me/+mem5_UuP05oyNDM9)（實機體驗討論、Bug 回報、裝置適配反饋與搶先測試）
 
 > 回報 Bug 時建議附上 **裝置型號**（如 RayNeo Pocket TV 2 / S905X5M 等）、**GlassTV 版本號** 及簡要復現步驟或截圖，方便更快定位修復。
