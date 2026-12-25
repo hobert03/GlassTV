@@ -18,8 +18,8 @@ import java.util.UUID
 /**
  * Sole owner of `System.loadLibrary("mydouyin_core")` in GlassTV.
  *
- * Strictly enforces lazy loading and double-checks [CoreMode.OMNI_CORE] so
- * BILI_ONLY users never load the native library or consume extra memory.
+ * Strictly enforces lazy on-demand loading: only loads when YouTube is enabled
+ * and entered, so Bilibili / Douyin / Hongguo users never load Go Core.
  */
 object OmniCoreManager {
     private const val TAG = "OmniCoreManager"

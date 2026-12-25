@@ -5,6 +5,7 @@ package netproxy
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -65,15 +66,26 @@ func (r *Resolver) Proxy(req *http.Request) (*url.URL, error) {
 }
 
 // NewTransport builds an http.Transport tuned for API and media traffic over r.
+// Prefers IPv4 (tcp4) to avoid stalled IPv6 routes on dual-stack Android TV boxes,
+// falling back to the requested network only if IPv4 dialing fails.
 func NewTransport(proxyFn func(*http.Request) (*url.URL, error)) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network == "tcp" {
+			if conn, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
+				return conn, nil
+			}
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
 	return &http.Transport{
-		Proxy: proxyFn,
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 proxyFn,
+		DialContext:           dialContext,
 		ForceAttemptHTTP2:     true,
-		ResponseHeaderTimeout: 20 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,

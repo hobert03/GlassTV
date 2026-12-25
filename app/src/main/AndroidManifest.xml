@@ -91,24 +91,6 @@
             android:exported="true"
             android:screenOrientation="sensorLandscape" />
 
-        <activity
-            android:name=".ui.SplashDarkActivity"
-            android:banner="@drawable/ic_biliglass_banner"
-            android:screenOrientation="sensorLandscape"
-            android:theme="@style/Theme.Blbl.Launcher.Dark" />
-
-        <activity
-            android:name=".ui.SplashTvPinkActivity"
-            android:banner="@drawable/ic_biliglass_banner"
-            android:screenOrientation="sensorLandscape"
-            android:theme="@style/Theme.Blbl.Launcher.TvPink" />
-
-        <activity
-            android:name=".ui.SplashTvPinkIllustrationActivity"
-            android:banner="@drawable/ic_biliglass_banner"
-            android:screenOrientation="sensorLandscape"
-            android:theme="@style/Theme.Blbl.Launcher.TvPinkIllustration" />
-
         <activity-alias
             android:name=".ui.MainLauncherDarkAlias"
             android:banner="@drawable/ic_biliglass_banner"

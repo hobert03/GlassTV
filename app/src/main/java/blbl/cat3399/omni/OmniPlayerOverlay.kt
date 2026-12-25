@@ -152,6 +152,9 @@ fun OmniThreeStateHud(
     capsuleFocused: Boolean,
     actions: List<OmniCapsuleAction>,
     capsuleFirstFocus: FocusRequester,
+    contentPaddingStart: androidx.compose.ui.unit.Dp = 28.dp,
+    contentPaddingEnd: androidx.compose.ui.unit.Dp = 112.dp,
+    capsuleEndPadding: androidx.compose.ui.unit.Dp = 10.dp,
     modifier: Modifier = Modifier,
 ) {
     val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
@@ -173,7 +176,12 @@ fun OmniThreeStateHud(
                             1f to Color(0xCC000000),
                         ),
                     )
-                    .padding(start = 28.dp, end = 120.dp, top = 48.dp, bottom = 22.dp),
+                    .padding(
+                        start = contentPaddingStart,
+                        end = contentPaddingEnd,
+                        top = 48.dp,
+                        bottom = 24.dp,
+                    ),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (isHongguo && !episodeBadge.isNullOrBlank()) {
@@ -188,6 +196,7 @@ fun OmniThreeStateHud(
                             text = "@$author",
                             style = GlassType.Title.copy(color = Color.White, fontWeight = FontWeight.W700),
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     if (title.isNotBlank()) {
@@ -206,6 +215,8 @@ fun OmniThreeStateHud(
                     BasicText(
                         text = hint,
                         style = GlassType.Caption.copy(color = Color.White.copy(alpha = 0.62f)),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -221,7 +232,7 @@ fun OmniThreeStateHud(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 28.dp, vertical = 4.dp),
+                        .padding(start = contentPaddingStart, end = contentPaddingEnd, top = 4.dp, bottom = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     BasicText(
@@ -249,26 +260,26 @@ fun OmniThreeStateHud(
             }
         }
 
-        // Right-side liquid glass capsule (84.dp wide, 42.dp corner, vertically centered)
+        // Right-side liquid glass capsule (80.dp wide, 40.dp corner, vertically centered, symmetric with left nav rail)
         AnimatedVisibility(
             visible = capsuleVisible || !isPlaying,
             enter = slideInHorizontally(tween(190, easing = GlassMotion.EaseOut)) { it / 2 } + fadeIn(tween(160)),
             exit = slideOutHorizontally(tween(180)) { it / 2 } + fadeOut(tween(150)),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 18.dp),
+                .padding(end = capsuleEndPadding),
         ) {
             Column(
                 modifier = Modifier
-                    .width(84.dp)
-                    .clip(RoundedCornerShape(42.dp))
+                    .width(80.dp)
+                    .clip(RoundedCornerShape(40.dp))
                     .background(Color(0xD916161A))
                     .border(
                         1.dp,
                         if (capsuleFocused) Color.White.copy(alpha = 0.42f) else Color.White.copy(alpha = 0.16f),
-                        RoundedCornerShape(42.dp),
+                        RoundedCornerShape(40.dp),
                     )
-                    .padding(vertical = 14.dp, horizontal = 8.dp),
+                    .padding(vertical = 12.dp, horizontal = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -334,6 +345,7 @@ fun OmniCommentsDrawer(
     onLoadMore: () -> Unit,
     onClose: () -> Unit,
     initialFocus: FocusRequester,
+    onRetry: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -389,7 +401,17 @@ fun OmniCommentsDrawer(
                         BasicText("載入評論中...", style = GlassType.Callout)
                     }
                     errorMsg != null && comments.isEmpty() -> {
-                        BasicText(errorMsg, style = GlassType.Callout.copy(color = GlassPalette.Red))
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            BasicText(errorMsg, style = GlassType.Callout.copy(color = GlassPalette.Red))
+                            if (onRetry != null) {
+                                GlassPillButton(
+                                    text = "重試載入評論",
+                                    selected = true,
+                                    accentColor = GlassPalette.Accent,
+                                    onClick = onRetry,
+                                )
+                            }
+                        }
                     }
                     comments.isEmpty() -> {
                         BasicText("暫無評論", style = GlassType.Callout)

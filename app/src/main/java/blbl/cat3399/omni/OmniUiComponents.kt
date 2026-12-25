@@ -337,11 +337,7 @@ fun HongguoNfCard(
         animationSpec = tween(120, easing = DecelerateEasing),
         label = "nfCardWidth",
     )
-    val liteScale by animateFloatAsState(
-        targetValue = if (focused && effectiveLite && perfProfile.enableFocusBounce) 1.04f else 1.0f,
-        animationSpec = tween(100, easing = DecelerateEasing),
-        label = "nfLiteScale",
-    )
+    val liteScale = 1.0f
     val infoAlpha by animateFloatAsState(
         targetValue = if (focused && !effectiveLite) 1f else 0f,
         animationSpec = tween(110, easing = DecelerateEasing),
@@ -612,18 +608,26 @@ fun HongguoPosterCard(
                     )
                 }
             }
-            if (item.durationSec > 0) {
+            val bottomBadgeText = when {
+                item.badge.isNotBlank() -> item.badge
+                item.progressSec > 0 -> "續播 ${formatDurationSec(item.progressSec)}"
+                item.durationSec > 0 -> formatDurationSec(item.durationSec)
+                else -> ""
+            }
+            if (bottomBadgeText.isNotBlank()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(end = 6.dp, bottom = 6.dp)
                         .clip(RoundedCornerShape(5.dp))
-                        .background(Color(0x8C000000))
+                        .background(Color(0xA6000000))
                         .padding(horizontal = 5.dp, vertical = 2.dp),
                 ) {
                     BasicText(
-                        text = formatDurationSec(item.durationSec),
+                        text = bottomBadgeText,
                         style = GlassType.Badge.copy(color = Color.White, fontSize = 9.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -665,9 +669,9 @@ fun HongguoTheaterHomeFeed(
     var focusedItem by remember(items.firstOrNull()?.id) { mutableStateOf(items.firstOrNull()) }
     val rowMemory = remember { mutableStateMapOf<Int, Int>() }
 
-    // Guide initial content focus straight onto Top 10 card 0 once feed arrives
+    // Guide initial content focus straight onto Top 10 card 0 once feed arrives (skip if user already focused a row)
     LaunchedEffect(items.isNotEmpty()) {
-        if (items.isNotEmpty()) {
+        if (items.isNotEmpty() && rowMemory.isEmpty()) {
             delay(80L)
             runCatching { firstRowFocusRequester.requestFocus() }
         }
@@ -785,7 +789,7 @@ fun HongguoTheaterHomeFeed(
                                     modifier = Modifier
                                         .weight(1f)
                                         .focusProperties {
-                                            if (colIdx == 0) left = FocusRequester.Cancel
+                                            // Allow LEFT on col 0 to reach the left nav rail; only clamp RIGHT edge.
                                             if (colIdx == rowItems.lastIndex) right = FocusRequester.Cancel
                                         },
                                 )

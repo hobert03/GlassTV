@@ -434,6 +434,7 @@ func parseLegacyVideoRenderer(m map[string]any) (Video, bool) {
 		}
 	}
 	v.DurationSec = parseDurationText(v.DurationText)
+	v.ProgressSec = extractResumeSeconds(m["thumbnailOverlays"], v.DurationSec, getPath(m, "navigationEndpoint", "watchEndpoint"))
 
 	// Author & ChannelID
 	for _, field := range []string{"ownerText", "longBylineText", "shortBylineText"} {
@@ -471,6 +472,34 @@ func parseLegacyVideoRenderer(m map[string]any) (Video, bool) {
 	return v, true
 }
 
+// extractResumeSeconds extracts cloud resume seconds from watchEndpoint.startTimeSeconds
+// or thumbnail resume-progress overlays (both legacy thumbnailOverlayResumePlaybackRenderer
+// and modern lockupViewModel thumbnailOverlayProgressBarViewModel).
+func extractResumeSeconds(node any, durationSec int, watch any) int {
+	if startSec := asInt(getPath(watch, "startTimeSeconds")); startSec > 0 {
+		return startSec
+	}
+	percent := 0
+	for _, r := range findAll(node, "thumbnailOverlayResumePlaybackRenderer") {
+		if p := asInt(r["percentDurationWatched"]); p > percent {
+			percent = p
+		}
+	}
+	if percent == 0 {
+		for _, r := range findAll(node, "thumbnailOverlayProgressBarViewModel") {
+			if p := asInt(r["startPercent"]); p > percent {
+				percent = p
+			} else if p := asInt(r["percentDurationWatched"]); p > percent {
+				percent = p
+			}
+		}
+	}
+	if percent > 0 && percent < 100 && durationSec > 0 {
+		return (durationSec * percent) / 100
+	}
+	return 0
+}
+
 // A playlist's contentId identifies the list. Only its watch endpoint can
 // supply a playable video, even when the contentId happens to be 11 bytes.
 func cardTarget(contentType, contentID string, watch any) (Video, bool) {
@@ -481,7 +510,10 @@ func cardTarget(contentType, contentID string, watch any) (Video, bool) {
 		mix := strings.HasPrefix(list, "RD") || strings.Contains(contentType, "RADIO")
 		return Video{ID: id, PlaylistID: list, IsMix: mix}, list != "" && videoIDRe.MatchString(id)
 	}
-	if contentType != "" && !strings.Contains(contentType, "VIDEO") && !strings.Contains(contentType, "PODCAST") {
+	if contentType != "" &&
+		!strings.Contains(contentType, "VIDEO") &&
+		!strings.Contains(contentType, "PODCAST") &&
+		!strings.Contains(contentType, "SHORT") {
 		return Video{}, false
 	}
 	if !videoIDRe.MatchString(id) {
@@ -520,18 +552,38 @@ func parseLegacyPlaylist(m map[string]any, radio bool) (Video, bool) {
 }
 
 // parseLockupViewModel parses YouTube's 2025-2026 lockupViewModel nodes used
-// across topic channels, home feeds, and related sidebars.
+// across topic channels, home feeds, FEhistory, and related sidebars.
 func parseLockupViewModel(m map[string]any) (Video, bool) {
 	watch := getPath(m, "rendererContext", "commandContext", "onTap", "innertubeCommand", "watchEndpoint")
-	v, ok := cardTarget(asString(m["contentType"]), asString(m["contentId"]), watch)
+	if watch == nil {
+		watch = getPath(m, "onTap", "innertubeCommand", "watchEndpoint")
+	}
+	if watch == nil {
+		watch = getPath(m, "navigationEndpoint", "watchEndpoint")
+	}
+	reelWatch := getPath(m, "rendererContext", "commandContext", "onTap", "innertubeCommand", "reelWatchEndpoint")
+	if reelWatch == nil {
+		reelWatch = getPath(m, "onTap", "innertubeCommand", "reelWatchEndpoint")
+	}
+	contentID := strings.TrimSpace(asString(m["contentId"]))
+	if !videoIDRe.MatchString(contentID) && reelWatch != nil {
+		contentID = strings.TrimSpace(asString(getPath(reelWatch, "videoId")))
+	}
+	v, ok := cardTarget(asString(m["contentType"]), contentID, watch)
 	if !ok {
 		return Video{}, false
+	}
+	if reelWatch != nil || strings.Contains(asString(m["contentType"]), "SHORT") {
+		v.IsShort = true
 	}
 	md := asMap(getPath(m, "metadata", "lockupMetadataViewModel"))
 	if md == nil {
 		md = asMap(m["metadata"])
 	}
 	title := textOf(getPath(md, "title"))
+	if title == "" {
+		title = textOf(m["title"])
+	}
 	if title == "" {
 		return Video{}, false
 	}
@@ -540,14 +592,23 @@ func parseLockupViewModel(m map[string]any) (Video, bool) {
 	if image == nil {
 		image = m["image"]
 	}
-	thumb := getPath(image, "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel")
-	if thumb == nil {
-		thumb = getPath(image, "thumbnailViewModel")
+	thumbCandidates := []any{
+		getPath(image, "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel", "image"),
+		getPath(image, "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel"),
+		getPath(image, "decoratedThumbnailViewModel", "thumbnail", "thumbnailViewModel", "image"),
+		getPath(image, "decoratedThumbnailViewModel", "thumbnail", "thumbnailViewModel"),
+		getPath(image, "thumbnailViewModel", "image"),
+		getPath(image, "thumbnailViewModel"),
+		image,
 	}
-	if thumb == nil {
-		thumb = image
+	cover := ""
+	for _, cand := range thumbCandidates {
+		if u := bestThumbnail(cand); u != "" {
+			cover = u
+			break
+		}
 	}
-	v.Cover = normalizeThumb(v.ID, bestThumbnail(thumb))
+	v.Cover = normalizeThumb(v.ID, cover)
 	for _, tb := range findAll(image, "thumbnailBadgeViewModel") {
 		txt := textOf(tb["text"])
 		if v.PlaylistID != "" {
@@ -560,13 +621,35 @@ func parseLockupViewModel(m map[string]any) (Video, bool) {
 		v.DurationText = cmp.Or(v.DurationText, txt)
 	}
 	v.DurationSec = parseDurationText(v.DurationText)
+	v.ProgressSec = extractResumeSeconds(image, v.DurationSec, watch)
 
-	// Author avatar & channel link
-	if av := bestThumbnail(getPath(md, "image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image")); av != "" {
-		v.AuthorAvatar = av
+	// Author avatar & channel link (handles both decoratedAvatarViewModel and direct avatarViewModel)
+	avatarCandidates := []any{
+		getPath(md, "image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"),
+		getPath(md, "image", "decoratedAvatarViewModel", "avatar", "avatarViewModel"),
+		getPath(md, "image", "avatarViewModel", "image"),
+		getPath(md, "image", "avatarViewModel"),
+		getPath(md, "image"),
 	}
-	if bid := asString(getPath(md, "image", "decoratedAvatarViewModel", "rendererContext", "commandContext", "onTap", "innertubeCommand", "browseEndpoint", "browseId")); strings.HasPrefix(bid, "UC") {
-		v.ChannelID = bid
+	for _, cand := range avatarCandidates {
+		if av := smallAvatarThumbnail(cand); av != "" {
+			v.AuthorAvatar = av
+			break
+		}
+		if av := bestThumbnail(cand); av != "" {
+			v.AuthorAvatar = av
+			break
+		}
+	}
+	for _, bid := range []string{
+		asString(getPath(md, "image", "decoratedAvatarViewModel", "rendererContext", "commandContext", "onTap", "innertubeCommand", "browseEndpoint", "browseId")),
+		asString(getPath(md, "image", "avatarViewModel", "rendererContext", "commandContext", "onTap", "innertubeCommand", "browseEndpoint", "browseId")),
+		asString(getPath(md, "image", "decoratedAvatarViewModel", "onTap", "innertubeCommand", "browseEndpoint", "browseId")),
+	} {
+		if strings.HasPrefix(bid, "UC") {
+			v.ChannelID = bid
+			break
+		}
 	}
 
 	// Metadata rows: row 0 = channel name, row 1 = views + publish time
@@ -662,6 +745,7 @@ func parseTileRenderer(m map[string]any) (Video, bool) {
 		}
 	}
 	v.DurationSec = parseDurationText(v.DurationText)
+	v.ProgressSec = extractResumeSeconds(getPath(hdr, "thumbnailOverlays"), v.DurationSec, watch)
 
 	// Parse metadata lines (line 0 = author/channel, subsequent lines = views/date)
 	for i, line := range asSlice(getPath(md, "lines")) {

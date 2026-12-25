@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -25,7 +26,7 @@ func init() { constructors[ModeYouTube] = newYTMode }
 var newYTService = func(cfg yt.Config) yt.Service { return yt.New(cfg) }
 
 const (
-	ytTimeout           = 25 * time.Second
+	ytTimeout           = 40 * time.Second
 	ytSeenVideoCap      = 1000
 	ytChannelSpreadWin  = 6
 	ytHomeMaxChainPages = 3
@@ -482,11 +483,11 @@ func (m *ytMode) authorFeed(ctx context.Context, channelID, cursor string) (Feed
 	if cursor == "" {
 		hero := MediaCard{
 			Source: ModeYouTube, ID: "user:" + channelID, Title: info.Name, Subtitle: info.SubCountText,
-			Author: info.Name, AuthorID: channelID, Cover: m.e.ImageURL(ModeYouTube, info.Avatar),
+			Author: info.Name, AuthorID: channelID, Cover: m.ytImageURL(info.Avatar),
 			CoverFormat: "auto", Aspect: Aspect3x4,
 			Extra: map[string]any{
 				"kind": "user", "handle": info.Handle, "signature": info.Description,
-				"followersText": info.SubCountText, "banner": m.e.ImageURL(ModeYouTube, info.Banner),
+				"followersText": info.SubCountText, "banner": m.ytImageURL(info.Banner),
 				"followed": info.Subscribed,
 			},
 		}
@@ -685,16 +686,43 @@ func (m *ytMode) cards(vs []yt.Video) []MediaCard {
 	return out
 }
 
+// ytImageURL normalizes protocol-relative URLs and returns direct HTTPS URLs
+// for public YouTube/Google image CDNs so Kotlin's OkHttpClient loads them
+// directly without bottlenecking Go Core's local /api/v1/image proxy.
+func (m *ytMode) ytImageURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	if strings.HasPrefix(u, "//") {
+		u = "https:" + u
+	}
+	if parsed, err := url.Parse(u); err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") {
+		host := strings.ToLower(parsed.Hostname())
+		isPublicYTCDN := host == "i.ytimg.com" || strings.HasSuffix(host, ".ytimg.com") ||
+			host == "yt3.ggpht.com" || strings.HasSuffix(host, ".ggpht.com") ||
+			host == "yt3.googleusercontent.com" || host == "lh3.googleusercontent.com" ||
+			strings.HasSuffix(host, ".googleusercontent.com")
+		if isPublicYTCDN && noOverseasProxy(m.e) {
+			return u
+		}
+	}
+	return m.e.ImageURL(ModeYouTube, u)
+}
+
 func (m *ytMode) card(v yt.Video) MediaCard {
 	extra := map[string]any{}
 	if v.PlaylistID != "" {
 		extra["playlistId"] = v.PlaylistID
 	}
+	if v.AuthorAvatar != "" {
+		extra["authorAvatar"] = m.ytImageURL(v.AuthorAvatar)
+	}
 	c := MediaCard{
 		Source: ModeYouTube, ID: v.ID, Title: v.Title, Author: v.Author, AuthorID: v.ChannelID,
 		Subtitle: joinNonEmpty(" · ", v.ViewText, v.PublishText),
-		Cover:    m.e.ImageURL(ModeYouTube, v.Cover), CoverFormat: "auto", Aspect: Aspect16x9,
-		Badge: v.DurationText, DurationSec: v.DurationSec, IsLive: v.IsLive, IsVertical: v.IsShort,
+		Cover:    m.ytImageURL(v.Cover), CoverFormat: "auto", Aspect: Aspect16x9,
+		Badge: v.DurationText, DurationSec: v.DurationSec, ProgressSec: v.ProgressSec, IsLive: v.IsLive, IsVertical: v.IsShort,
 		Extra: extra,
 	}
 	if v.IsLive {
@@ -835,7 +863,7 @@ func (m *ytMode) Comments(ctx context.Context, id, cursor string) (CommentPage, 
 	out := CommentPage{Items: make([]Comment, 0, len(p.Items)), NextCursor: p.Continuation, HasMore: p.Continuation != ""}
 	for _, c := range p.Items {
 		out.Items = append(out.Items, Comment{
-			ID: c.ID, Author: c.Author, Avatar: m.e.ImageURL(ModeYouTube, c.Avatar), Text: c.Text,
+			ID: c.ID, Author: c.Author, Avatar: m.ytImageURL(c.Avatar), Text: c.Text,
 			TimeText: c.TimeText, LikeCount: parseCountText(c.Likes), ReplyCount: int64(c.ReplyCount),
 		})
 	}
@@ -953,7 +981,7 @@ func (m *ytMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) (P
 	relatedCards := m.cards(d.Related)
 	s := PlaySession{
 		ID: id, Title: d.Title, Author: d.Author, AuthorID: d.ChannelID,
-		Cover: m.e.ImageURL(ModeYouTube, d.Cover),
+		Cover: m.ytImageURL(d.Cover),
 		IsLive: ws.IsLive, IsVertical: d.IsShort, AspectRatio: 16.0 / 9, DurationSec: d.DurationSec,
 		Subtitle: joinNonEmpty(" · ", d.ViewText, d.PublishText),
 		Actions: PlayActions{
@@ -1104,7 +1132,10 @@ func (m *ytMode) ReportWatchtime(ctx context.Context, videoID string, posSec, du
 	}
 	tr, ok := m.getTracking(id)
 	if !ok {
-		return nil
+		tr = yt.PlaybackTracking{
+			PlaybackURL:  "https://www.youtube.com/api/stats/playback?docid=" + url.QueryEscape(id),
+			WatchtimeURL: "https://www.youtube.com/api/stats/watchtime?docid=" + url.QueryEscape(id),
+		}
 	}
 	return m.svc.ReportWatchtime(ctx, tr, id, posSec, durSec, playing)
 }
@@ -1347,7 +1378,7 @@ func (m *ytMode) Auth(ctx context.Context) AuthState {
 		CanQR:          true,
 		AccountName:    acc.Name,
 		Handle:         acc.Handle,
-		AvatarURL:      acc.Avatar,
+		AvatarURL:      m.ytImageURL(acc.Avatar),
 		MembershipTier: tier,
 	}
 }

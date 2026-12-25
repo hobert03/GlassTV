@@ -147,8 +147,16 @@ class GuoDuoProvider(
         httpClient.newBuilder()
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+    private val failFastClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
             .build()
     }
     private val updateExecutor = Executors.newSingleThreadExecutor { r ->
@@ -482,6 +490,18 @@ class GuoDuoProvider(
         } catch (t: Throwable) {
             Log.w(TAG, "preResolve failed id=$id ep=$episodeId: ${t.message}")
             null
+        }
+    }
+
+    override fun invalidatePlayCache(mediaId: String, episodeId: String) {
+        val vid = episodeId.trim().ifBlank { mediaId.trim() }
+        if (vid.isNotEmpty()) {
+            playCache.remove(vid)
+            freshPlayVids.add(vid)
+        }
+        if (mediaId.isNotBlank() && mediaId != vid) {
+            playCache.remove(mediaId.trim())
+            freshPlayVids.add(mediaId.trim())
         }
     }
 
@@ -837,6 +857,45 @@ class GuoDuoProvider(
         ensureCoreReadyOrThrow()
         callCore("history.delete", JSONObject().put("seriesId", mediaId))
         true
+    }
+
+    override suspend fun reportPlayProgress(
+        sessionId: String,
+        item: OmniMediaItem,
+        positionSec: Int,
+        durationSec: Int,
+        finished: Boolean,
+        flush: Boolean,
+    ) {
+        val seriesId = item.authorId.ifBlank { item.id }
+        if (seriesId.isBlank()) return
+        val episodeId = if (item.authorId.isNotBlank()) item.id else ""
+        val epIndex = Regex("(\\d+)").find(item.badge)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()?.minus(1)?.coerceAtLeast(0) ?: 0
+        reportProgress(
+            mediaId = seriesId,
+            episodeId = episodeId,
+            episodeIndex = epIndex,
+            positionMs = positionSec.coerceAtLeast(0) * 1000L,
+            title = item.title,
+            cover = item.cover,
+        )
+    }
+
+    override suspend fun getHistory(limit: Int): List<OmniMediaItem> =
+        if (limit <= 0) emptyList() else getHongguoTrack("history").take(limit)
+
+    override suspend fun clearHistory() {
+        blbl.cat3399.omni.OmniHistoryStore.clearWatch(appContext, MODE)
+        runCatching {
+            val items = getHongguoTrack("history")
+            items.forEach { item ->
+                val seriesId = item.authorId.ifBlank { item.id }
+                if (seriesId.isNotBlank()) {
+                    runCatching { deleteHistory(seriesId) }
+                }
+            }
+        }
     }
 
     private fun coreHotDir(): File = File(appContext.filesDir, CORE_HOT_DIR)
@@ -1660,7 +1719,7 @@ class GuoDuoProvider(
             .header("Origin", HEMA_BASE)
             .header("Referer", "$HEMA_BASE/")
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        failFastClient.newCall(req).execute().use { resp ->
             if (resp.code != 200) throw IOException("HTTP ${resp.code}")
             return readBoundedBody(resp.body?.byteStream())
         }

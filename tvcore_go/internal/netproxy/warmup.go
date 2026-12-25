@@ -21,15 +21,23 @@ var (
 // pre-warmed TLS/HTTP2 handshakes are reused immediately by media/API requests.
 func SharedDirectTransport() *http.Transport {
 	sharedDirectOnce.Do(func() {
+		dialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
 		sharedDirectTr = &http.Transport{
 			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if network == "tcp" {
+					if conn, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
+						return conn, nil
+					}
+				}
+				return dialer.DialContext(ctx, network, addr)
+			},
 			ForceAttemptHTTP2:     true,
 			TLSHandshakeTimeout:   8 * time.Second,
-			ResponseHeaderTimeout: 20 * time.Second,
+			ResponseHeaderTimeout: 25 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 			MaxIdleConns:          64,
 			MaxIdleConnsPerHost:   16,

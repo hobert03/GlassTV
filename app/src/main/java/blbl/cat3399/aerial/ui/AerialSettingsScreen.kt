@@ -813,7 +813,7 @@ fun MasterDetailSettingsPage(
                                 }
                             }
 
-                            // Strictly hidden in BILI_ONLY mode (zero OmniCoreManager calls)
+                            // Hidden when only Bilibili is enabled (zero OmniCoreManager calls)
                             if (isOmniCore) {
                                 OmniAccountsSettingsSection(
                                     isGapps = isGapps,
