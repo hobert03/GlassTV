@@ -118,6 +118,9 @@ fun OmniDouyinFeedPlayer(
     var drawerOpenedAtMs by remember { mutableLongStateOf(0L) }
     var lastSwitchAtMs by remember { mutableLongStateOf(0L) }
     var okLongFired by remember { mutableStateOf(false) }
+    var playJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var preResolveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var retriedExpiredToken by remember { mutableLongStateOf(-1L) }
 
     var comments by remember { mutableStateOf<List<OmniComment>>(emptyList()) }
     var commentsCursor by remember { mutableStateOf("") }
@@ -134,13 +137,13 @@ fun OmniDouyinFeedPlayer(
     val exoPlayer = remember(context, perfProfile.isLowPowerTier) {
         val loadControl = if (perfProfile.isLowPowerTier) {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(6_000, 14_000, 400, 1_000)
-                .setBackBuffer(3_000, false)
+                .setBufferDurationsMs(4_000, 12_000, 250, 800)
+                .setBackBuffer(2_000, false)
                 .build()
         } else {
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(8_000, 20_000, 400, 1_200)
-                .setBackBuffer(6_000, false)
+                .setBufferDurationsMs(6_000, 16_000, 300, 1_000)
+                .setBackBuffer(4_000, false)
                 .build()
         }
         ExoPlayer.Builder(context.applicationContext)
@@ -155,17 +158,39 @@ fun OmniDouyinFeedPlayer(
             .build()
     }
 
-    fun closeCurrentSession() {
+    fun flushYouTubeShortWatchtime(item: OmniMediaItem?, playing: Boolean, finished: Boolean = false) {
+        if (mode != "youtube" || item == null || item.id.isBlank()) return
+        val posSec = (exoPlayer.currentPosition / 1000.0).coerceAtLeast(0.0)
+        val durSec = (exoPlayer.duration / 1000.0).coerceAtLeast(0.0)
+        if (posSec <= 0.5 && !finished) return
+        val vid = item.id
+        blbl.cat3399.BlblApp.launchIo {
+            runCatching {
+                client.reportYouTubeWatchtime(
+                    videoId = vid,
+                    positionSec = posSec,
+                    durationSec = durSec,
+                    playing = playing,
+                    finished = finished,
+                )
+            }
+        }
+    }
+
+    fun closeCurrentSession(itemSnapshot: OmniMediaItem? = currentItem, finished: Boolean = false) {
         val prev = activeSessionId
-        val item = currentItem
+        val item = itemSnapshot
         val posSec = (exoPlayer.currentPosition / 1000L).toInt().coerceAtLeast(0)
         val durSec = (exoPlayer.duration / 1000L).toInt().coerceAtLeast(0)
         activeSessionId = null
+        if (mode == "youtube") {
+            flushYouTubeShortWatchtime(item = item, playing = false, finished = finished)
+        }
         if (!prev.isNullOrBlank()) {
-            scope.launch {
+            blbl.cat3399.BlblApp.launchIo {
                 if (item != null && posSec > 0) {
                     runCatching {
-                        client.reportPlayProgress(prev, item, posSec, durSec, finished = false, flush = true)
+                        client.reportPlayProgress(prev, item, posSec, durSec, finished = finished, flush = true)
                     }
                 }
                 runCatching { client.closePlay(prev) }
@@ -190,10 +215,17 @@ fun OmniDouyinFeedPlayer(
         }
     }
 
-    fun playItemAt(index: Int) {
+    fun playItemAt(index: Int, bypassCache: Boolean = false) {
         val target = queue.getOrNull(index) ?: return
+        val prevItem = currentItem
         val myToken = switchToken + 1L
         switchToken = myToken
+        playJob?.cancel()
+        preResolveJob?.cancel()
+        closeCurrentSession(itemSnapshot = prevItem, finished = false)
+        // Stop old playback immediately to eliminate residual audio while resolving next item.
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
         currentIndex = index
         activeAuthorId = target.authorId
         firstFrameRendered = false
@@ -207,27 +239,33 @@ fun OmniDouyinFeedPlayer(
         previewTick = SystemClock.uptimeMillis()
         capsuleFocused = false
 
-        closeCurrentSession()
         runCatching { OmniHistoryStore.recordWatch(context, target) }
 
         if (queue.size - 1 - index <= 3) {
             loadMoreMetadataIfNeeded()
         }
 
-        // Pre-resolve N+1 stream URL in Go Core only (strictly single ExoPlayer instance).
+        // Pre-resolve N+1 and N+2 stream URLs in background (strictly single ExoPlayer instance).
         if (mode == "douyin" || mode == "hongguo") {
-            val nextItem = queue.getOrNull(index + 1)
-            if (nextItem != null && nextItem.id.isNotBlank()) {
-                scope.launch {
-                    runCatching { client.preResolve(source = mode, id = nextItem.id) }
+            val nextTargets = listOfNotNull(queue.getOrNull(index + 1), queue.getOrNull(index + 2))
+                .filter { it.id.isNotBlank() && it.id != target.id }
+            if (nextTargets.isNotEmpty()) {
+                preResolveJob = scope.launch {
+                    for (nextItem in nextTargets) {
+                        if (!OmniFastSwitchGuard.isTokenCurrent(myToken, switchToken)) break
+                        runCatching { client.preResolve(source = mode, id = nextItem.id) }
+                    }
                 }
             }
         }
 
-        scope.launch {
+        playJob = scope.launch {
+            if (bypassCache) {
+                client.invalidatePlayCache(mode, target.id)
+            }
             runCatching { client.play(mode, target.id) }
                 .onSuccess { session ->
-                    if (myToken != switchToken) {
+                    if (!OmniFastSwitchGuard.isTokenCurrent(myToken, switchToken)) {
                         if (session.sessionId.isNotBlank()) {
                             runCatching { client.closePlay(session.sessionId) }
                         }
@@ -247,7 +285,7 @@ fun OmniDouyinFeedPlayer(
                     exoPlayer.playWhenReady = true
                 }
                 .onFailure { err ->
-                    if (myToken != switchToken) return@onFailure
+                    if (!OmniFastSwitchGuard.isTokenCurrent(myToken, switchToken)) return@onFailure
                     streamError = "載入失敗：${err.message}"
                 }
         }
@@ -365,6 +403,9 @@ fun OmniDouyinFeedPlayer(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (!playing && mode == "youtube") {
+                    flushYouTubeShortWatchtime(item = currentItem, playing = false, finished = false)
+                }
             }
 
             override fun onRenderedFirstFrame() {
@@ -375,12 +416,27 @@ fun OmniDouyinFeedPlayer(
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                } else if (state == Player.STATE_ENDED && autoNext) {
-                    switchBy(+1)
+                } else if (state == Player.STATE_ENDED) {
+                    if (mode == "youtube") {
+                        flushYouTubeShortWatchtime(item = currentItem, playing = false, finished = true)
+                    }
+                    if (autoNext) {
+                        switchBy(+1)
+                    }
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val item = currentItem
+                if (item != null &&
+                    OmniPlaybackErrorPolicy.isRetryable(error) &&
+                    retriedExpiredToken != switchToken
+                ) {
+                    retriedExpiredToken = switchToken
+                    showToast("連結已過期，正在重新解析...")
+                    playItemAt(currentIndex, bypassCache = true)
+                    return
+                }
                 streamError = "播放失敗：${error.errorCodeName}"
                 showDelayedSpinner = false
             }
@@ -549,7 +605,7 @@ fun OmniDouyinFeedPlayer(
 
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        if (event.repeatCount > 0 || now - lastSwitchAtMs < 350L) {
+                        if (event.repeatCount > 0 || !OmniFastSwitchGuard.canSwitch(lastSwitchAtMs, now)) {
                             return@onPreviewKeyEvent true
                         }
                         lastSwitchAtMs = now
@@ -687,7 +743,7 @@ fun OmniDouyinFeedPlayer(
                     )
                 }
 
-                // 3-state HUD
+                // 3-state HUD (112.dp symmetric horizontal clearance: 10.dp edge + 80.dp capsule + 22.dp safe gap)
                 OmniThreeStateHud(
                     isHongguo = false,
                     title = currentItem?.title.orEmpty(),
@@ -701,6 +757,9 @@ fun OmniDouyinFeedPlayer(
                     capsuleFocused = capsuleFocused,
                     actions = actions,
                     capsuleFirstFocus = capsuleFirstFocus,
+                    contentPaddingStart = 112.dp,
+                    contentPaddingEnd = 112.dp,
+                    capsuleEndPadding = 10.dp,
                 )
 
                 // Comments drawer
@@ -712,6 +771,7 @@ fun OmniDouyinFeedPlayer(
                     onLoadMore = { loadComments(reset = false) },
                     onClose = { closeDrawer() },
                     initialFocus = drawerFocus,
+                    onRetry = { loadComments(reset = true) },
                 )
 
                 // Queue drawer

@@ -98,6 +98,7 @@ type Video struct {
 	Cover         string
 	DurationText  string
 	DurationSec   int
+	ProgressSec   int
 	ViewText      string
 	PublishText   string
 	Description   string

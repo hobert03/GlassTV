@@ -30,24 +30,35 @@ object OmniHistoryStore {
     fun mergeWithCloud(context: Context, mode: String, cloudItems: List<OmniMediaItem>): List<OmniMediaItem> {
         val local = listWatch(context, mode)
         val merged = LinkedHashMap<String, OmniMediaItem>()
-        for (item in local + cloudItems) {
+        for (item in local) {
             if (item.id.isBlank()) continue
             val normalized = if (item.source.isBlank()) item.copy(source = mode) else item
+            merged[normalized.id] = normalized
+        }
+        val nowMs = System.currentTimeMillis()
+        for ((idx, item) in cloudItems.withIndex()) {
+            if (item.id.isBlank()) continue
+            val normalized = (if (item.source.isBlank()) item.copy(source = mode) else item).let {
+                // Cloud FEhistory items may omit watchedAt; preserve cloud recency order without losing to stale local entries.
+                if (it.watchedAtMs > 0L) it else it.copy(watchedAtMs = nowMs - idx * 1000L)
+            }
             val prev = merged[normalized.id]
             if (prev == null) {
                 merged[normalized.id] = normalized
             } else {
-                val winner = when {
-                    normalized.watchedAtMs > prev.watchedAtMs -> normalized
-                    normalized.watchedAtMs < prev.watchedAtMs -> prev
-                    normalized.progressSec >= prev.progressSec -> normalized
-                    else -> prev
+                // Prefer cloud resume position when cloud has a newer or further progressSec.
+                val bestProgress = when {
+                    normalized.progressSec > 0 && normalized.watchedAtMs >= prev.watchedAtMs -> normalized.progressSec
+                    normalized.progressSec > prev.progressSec -> normalized.progressSec
+                    else -> prev.progressSec
                 }
+                val winner = if (normalized.watchedAtMs >= prev.watchedAtMs) normalized else prev
                 merged[normalized.id] = winner.copy(
-                    cover = winner.cover.ifBlank { prev.cover },
-                    title = winner.title.ifBlank { prev.title },
-                    author = winner.author.ifBlank { prev.author },
-                    authorId = winner.authorId.ifBlank { prev.authorId },
+                    progressSec = bestProgress,
+                    cover = normalized.cover.ifBlank { prev.cover },
+                    title = normalized.title.ifBlank { prev.title },
+                    author = normalized.author.ifBlank { prev.author },
+                    authorId = normalized.authorId.ifBlank { prev.authorId },
                 )
             }
         }

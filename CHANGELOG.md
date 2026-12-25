@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## [3.0] - 2026-12-25
+
+### 底層架構重構與瘦身
+- **統一引擎介面**：新增 `OmniPlatformProvider`、`YouTubeGoCoreProvider` 與 `OmniProviderRegistry`，將 `OmniCoreClient` 瘦身為薄門面；`onTrimMemory` 改經 Registry 僅轉發已初始化的 Provider，確保非 YouTube 用戶全程零 Go Core 誤喚起。
+- **核心檔案模組化**：將 `AerialPages.kt` 拆分為 `AerialHomePage.kt`、`AerialSearchPage.kt`、`AerialMinePage.kt`、`AerialSettingsPage.kt` 與 `AerialPageCommon.kt`，並從 `AerialPlayerActivity.kt` 抽出字幕載入、進度協調與 UI 元件；完整保留 Media3 HDR／2x 補幀／音訊升混管線與 JNI 契約。
+- **清理歷史死碼**：移除舊版 `BILI_ONLY` / `OMNI_CORE` 殘留分支、`CoreLockOnboarding` 及無引用舊 Splash Activity，並同步更新 `README.md` 與 `THIRD_PARTY_NOTICES.md`。
+
+### YouTube 穩定性、圖片直連與雙向歷史同步
+- **連線加速與防超時**：`tvcore_go` 改採 `tcp4`（IPv4 優先）撥號，放寬 Go Core 與本地 `127.0.0.1` 讀取超時。
+- **圖片直連**：`i.ytimg.com` 與 `yt3.ggpht.com` 等縮圖／頭像改由 Kotlin `OkHttpClient` 直連並統一補齊 `https://` 前綴，解除 `image.go` 併發樽頸。
+- **新版 `lockupViewModel` 解析**：補齊 `decoratedAvatarViewModel`／`avatarViewModel` 頭像、縮圖陣列、`contentId` 與 `ProgressSec` 續播秒數。
+- **雙向觀看紀錄同步**：雲端 `FEhistory` 支援續播秒數合併與「刷新雲端」鍵，開播優先採用最新雲端進度；16:9 與 9:16 Shorts 播放器於暫停、切條、返回退出時即時 flush 回寫。
+
+### 抖音與紅果短劇：載入加速、版面優化與 Bug 修復
+- **載入提速**：抖音遊客憑證新增 6 小時本機持久化 TTL、N+1 / N+2 背景預解析與快起播 `LoadControl`；紅果首頁頻道與劇集併發載入、備援切換 `failFastClient`（5s/6s 短超時）並修正下一集預解析。
+- **9:16 滿版佈局與 D-Pad 焦點**：移除短影音畫布外層淺色白邊、左右懸浮膠囊鏡像貼邊對稱（`10.dp + 80.dp`）、左下角文字加上 `112.dp` 安全避讓與長字省略；修復抖音評論重試聚焦、紅果 6 欄網格第 0 欄左鍵鎖死、Top 10 上鍵脫鉤、返回焦點跳頂與 `liteMode` 閃爍。
+- **播放器修復**：403/410/`SourceException` 自動跳過快取單次重試、快切立即停播消殘音、修復紅果第 1 集 `omniMediaId` 未對齊導致 `STATE_ENDED` 跳錯劇與 9:16／16:9 混播 `ResizeMode` 復位。
+
 ## [1.2] - 2026-12-23
 
 ### 新增

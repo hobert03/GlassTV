@@ -94,7 +94,7 @@ func New(cfg Config) *Client {
 		c.mediaHTTP = cfg.HTTPClient
 	} else {
 		tr := netproxy.NewTransport(c.proxy.Proxy)
-		c.http = &http.Client{Transport: tr, Timeout: 20 * time.Second}
+		c.http = &http.Client{Transport: tr, Timeout: 35 * time.Second}
 		// Media streaming uses no whole-request timeout; internal/media enforces per-read idle timeouts.
 		c.mediaHTTP = &http.Client{Transport: tr}
 	}
@@ -1227,18 +1227,42 @@ func (c *Client) ReportWatchtime(ctx context.Context, tracking PlaybackTracking,
 	if base == "" {
 		base = strings.TrimSpace(tracking.PlaybackURL)
 	}
+	if base == "" && strings.TrimSpace(videoID) != "" {
+		base = c.baseURL + "/api/stats/watchtime?docid=" + url.QueryEscape(strings.TrimSpace(videoID))
+	}
 	if base == "" {
 		return errors.New("yt: missing playbackTracking url")
-	}
-	u, err := url.Parse(base)
-	if err != nil {
-		return fmt.Errorf("yt: invalid tracking url: %w", err)
 	}
 	if posSec < 0 {
 		posSec = 0
 	}
-	q := u.Query()
+	cpn := randomCPN()
 	loc := c.Locale()
+
+	// Best-effort initial playback ping when PlaybackURL is explicitly supplied alongside WatchtimeURL.
+	if pb := strings.TrimSpace(tracking.PlaybackURL); pb != "" && pb != base {
+		if pu, perr := url.Parse(pb); perr == nil {
+			pq := pu.Query()
+			if pq.Get("docid") == "" && videoID != "" {
+				pq.Set("docid", videoID)
+			}
+			pq.Set("ns", "yt")
+			pq.Set("ver", "2")
+			pq.Set("hl", loc.HL)
+			pq.Set("gl", loc.GL)
+			if pq.Get("cpn") == "" {
+				pq.Set("cpn", cpn)
+			}
+			pu.RawQuery = pq.Encode()
+			_ = c.doWatchtimeGet(ctx, pu.String(), loc.AcceptLanguage, false)
+		}
+	}
+
+	u, err := url.Parse(base)
+	if err != nil {
+		return fmt.Errorf("yt: invalid tracking url: %w", err)
+	}
+	q := u.Query()
 	if q.Get("docid") == "" && videoID != "" {
 		q.Set("docid", videoID)
 	}
@@ -1247,7 +1271,7 @@ func (c *Client) ReportWatchtime(ctx context.Context, tracking PlaybackTracking,
 	q.Set("hl", loc.HL)
 	q.Set("gl", loc.GL)
 	if q.Get("cpn") == "" {
-		q.Set("cpn", randomCPN())
+		q.Set("cpn", cpn)
 	}
 	posStr := strconv.FormatFloat(posSec, 'f', 3, 64)
 	q.Set("cmt", posStr)
@@ -1267,16 +1291,25 @@ func (c *Client) ReportWatchtime(ctx context.Context, tracking PlaybackTracking,
 	}
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	err = c.doWatchtimeGet(ctx, u.String(), loc.AcceptLanguage, false)
+	if err != nil && ctx.Err() == nil {
+		// Retry once (refreshing OAuth access token if needed) on transient timeout or 401.
+		err = c.doWatchtimeGet(ctx, u.String(), loc.AcceptLanguage, c.hasOAuth())
+	}
+	return err
+}
+
+func (c *Client) doWatchtimeGet(ctx context.Context, rawURL, acceptLang string, forceRefreshToken bool) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", DefaultUA)
-	req.Header.Set("Accept-Language", loc.AcceptLanguage)
+	req.Header.Set("Accept-Language", acceptLang)
 	req.Header.Set("Origin", defaultBaseURL)
 	req.Header.Set("Referer", defaultBaseURL+"/")
 	if c.hasOAuth() {
-		if tok, terr := c.ensureAccessToken(ctx, false); terr == nil && tok != "" {
+		if tok, terr := c.ensureAccessToken(ctx, forceRefreshToken); terr == nil && tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 	} else if c.cfg.WebCookies != nil {

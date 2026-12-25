@@ -2,6 +2,7 @@ package blbl.cat3399.omni.provider
 
 import android.content.ComponentCallbacks2
 import android.content.Context
+import blbl.cat3399.omni.DouyinCookieTtlPolicy
 import blbl.cat3399.omni.OmniAuthStatus
 import blbl.cat3399.omni.OmniChannel
 import blbl.cat3399.omni.OmniComment
@@ -87,6 +88,7 @@ class MyDvProvider(
         private const val MAX_ACTIVE_SESSIONS = 16
         private const val MAX_ACTIVE_SESSIONS_LOW = 6
         private const val VIDEO_CACHE_TTL_MS = 10L * 60L * 1000L
+        private const val KEY_COOKIE_BOOTSTRAPPED_AT_MS = "cookie_bootstrapped_at_ms"
         private const val MAX_EMPTY_BODY_RETRIES = 3
         private const val EMPTY_BODY_RETRY_DELAY_MS = 60L
         private const val MAX_LANDING_REDIRECTS = 5
@@ -315,6 +317,14 @@ class MyDvProvider(
         }.getOrNull()
     }
 
+    override fun invalidatePlayCache(mediaId: String, episodeId: String) {
+        val key = mediaId.trim()
+        if (key.isEmpty()) return
+        synchronized(videoCacheLock) {
+            videoCache.remove(key)
+        }
+    }
+
     override suspend fun play(
         mediaId: String,
         episodeId: String,
@@ -520,6 +530,24 @@ class MyDvProvider(
             watchedAtMs = System.currentTimeMillis(),
         )
         runCatching { OmniHistoryStore.recordWatch(context, stamped) }
+    }
+
+    override suspend fun reportPlayProgress(
+        sessionId: String,
+        item: OmniMediaItem,
+        positionSec: Int,
+        durationSec: Int,
+        finished: Boolean,
+        flush: Boolean,
+    ) {
+        recordWatchProgress(item = item, positionSec = positionSec, durationSec = durationSec)
+    }
+
+    override suspend fun getHistory(limit: Int): List<OmniMediaItem> =
+        if (limit <= 0) emptyList() else OmniHistoryStore.listWatch(context, MODE).take(limit)
+
+    override suspend fun clearHistory() {
+        OmniHistoryStore.clearWatch(context, MODE)
     }
 
     private suspend fun fetchVideoDetail(awemeId: String): CachedVideo {
@@ -745,16 +773,47 @@ class MyDvProvider(
 
     private suspend fun ensureSessionCookie(forceRefresh: Boolean = false): SessionCookie {
         val current = loadCookie()
-        if (!forceRefresh && bootstrapped && !current.getValue("ttwid").isNullOrBlank()) {
-            return current
+        val nowMs = System.currentTimeMillis()
+        val persistedAtMs = prefs.getLong(KEY_COOKIE_BOOTSTRAPPED_AT_MS, 0L)
+        if (!forceRefresh) {
+            if (bootstrapped && !current.getValue("ttwid").isNullOrBlank()) {
+                return current
+            }
+            if (DouyinCookieTtlPolicy.isGuestCookieFresh(
+                    bootstrappedAtMs = persistedAtMs,
+                    nowMs = nowMs,
+                    hasTtwid = !current.getValue("ttwid").isNullOrBlank(),
+                    hasVerifyFp = !current.getValue("s_v_web_id").isNullOrBlank(),
+                    hasMsToken = !current.getValue("msToken").isNullOrBlank(),
+                )
+            ) {
+                bootstrapped = true
+                return current
+            }
         }
         return sessionMutex.withLock {
             val latest = loadCookie()
-            if (!forceRefresh && bootstrapped && !latest.getValue("ttwid").isNullOrBlank()) {
-                return latest
+            val lockNowMs = System.currentTimeMillis()
+            val lockPersistedAtMs = prefs.getLong(KEY_COOKIE_BOOTSTRAPPED_AT_MS, 0L)
+            if (!forceRefresh) {
+                if (bootstrapped && !latest.getValue("ttwid").isNullOrBlank()) {
+                    return latest
+                }
+                if (DouyinCookieTtlPolicy.isGuestCookieFresh(
+                        bootstrappedAtMs = lockPersistedAtMs,
+                        nowMs = lockNowMs,
+                        hasTtwid = !latest.getValue("ttwid").isNullOrBlank(),
+                        hasVerifyFp = !latest.getValue("s_v_web_id").isNullOrBlank(),
+                        hasMsToken = !latest.getValue("msToken").isNullOrBlank(),
+                    )
+                ) {
+                    bootstrapped = true
+                    return latest
+                }
             }
             val next = bootstrapCookie(latest)
             saveCookie(next)
+            prefs.edit().putLong(KEY_COOKIE_BOOTSTRAPPED_AT_MS, System.currentTimeMillis()).apply()
             bootstrapped = true
             next
         }

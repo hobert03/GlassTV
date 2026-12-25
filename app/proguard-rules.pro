@@ -32,6 +32,7 @@
 }
 
 # --- Omni Provider 與資料模型 ---
+-keep interface blbl.cat3399.omni.provider.OmniPlatformProvider { *; }
 -keep interface blbl.cat3399.omni.provider.OmniNativeProvider { *; }
 -keep class blbl.cat3399.omni.provider.GuoDuoProvider {
     public <init>(android.content.Context, okhttp3.OkHttpClient);

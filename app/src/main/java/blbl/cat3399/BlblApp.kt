@@ -10,8 +10,7 @@ import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.log.CrashTracker
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.net.WebCookieMaintainer
-import blbl.cat3399.omni.OmniCoreClient
-import blbl.cat3399.omni.OmniCoreManager
+import blbl.cat3399.omni.OmniProviderRegistry
 import blbl.cat3399.player.hdr.HdrCompatEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,10 +72,7 @@ class BlblApp : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        OmniCoreClient.trimMemory(level)
-        if (OmniCoreManager.isLoaded()) {
-            OmniCoreManager.trimMemory(level)
-        }
+        OmniProviderRegistry.trimMemory(level)
     }
 
     companion object {

@@ -1,6 +1,6 @@
 # Third-Party Notices & Acknowledgments
 
-**GlassTV** ([https://github.com/hobert03/GlassTV](https://github.com/hobert03/GlassTV), formerly **BiliGlass**) is licensed under the GNU General Public License v3.0 (GPL-3.0). This project builds upon and integrates the following open-source libraries, components, and upstream references.
+**GlassTV** ([https://github.com/hobert03/GlassTV](https://github.com/hobert03/GlassTV)) is licensed under the GNU General Public License v3.0 (GPL-3.0). This project builds upon and integrates the following open-source libraries, components, and upstream references.
 
 ## 1. Upstream & Reference Projects
 
@@ -10,15 +10,15 @@
 | **[QxTeak/bdFun](https://github.com/QxTeak/bdFun)** | GPL-3.0 | Float WSOLA time-scale audio engine adapted in `WsolaTempoStretcher.kt` & `TempoAudioProcessor.kt`, multi-mirror UPOS CDN failover idea, and visual design inspiration. |
 | **Aerial TV** | MIT + OFL-1.1 | Visual design inspiration for tvOS-style Liquid Glass focus elevation, floating glass chrome, and `Inter` variable typography pairing. |
 | **Inter Font** (`inter.ttf`) | SIL Open Font License 1.1 (OFL-1.1) | Variable UI & display typeface bundled in `app/src/main/res/font/inter.ttf`. |
-| **[margbug01/MyDouyin](https://github.com/margbug01/MyDouyin)** | Apache-2.0 | Modified and slimmed into the YouTube-only Go Core (`tvcore_go/` & JNI `libmydouyin_core.so` via `CoreBridge`), loaded strictly on demand when YouTube is enabled. |
+| **[margbug01/MyDouyin](https://github.com/margbug01/MyDouyin)** | Apache-2.0 | Modified and ported into the slimmed YouTube-only Go Core (`tvcore_go/` & JNI `libmydouyin_core.so` via `dev.margbug.mydouyin.tv.core.CoreBridge`), loaded strictly on demand when YouTube is enabled and entered. |
 | **[mytv-android/myDV](https://github.com/mytv-android/myDV)** | GPL-3.0 | UI/UX and TV remote interaction reference for 9:16 vertical short-video immersive feed playback. |
 | **[81199000/GuoDuo-TV](https://github.com/81199000/GuoDuo-TV)** / **GuoDuo-Android** | GPL-3.0 | UI/UX layout reference for short-drama theater browsing, Hero Banner, and 100-episode segmented grids, plus native Hongguo provider (`GuoDuoProvider.kt`) and dual-ABI `liblvguo_core.so` (`ink.pengfei.lvguo.core.CoreBridge`). |
 | **[yangyu2004/myDV](https://github.com/yangyu2004/myDV)** | Open Source (Reference) | Pure-Kotlin Douyin client protocol reference (`MyDvProvider.kt`: SM3 / `a_bogus` signing, guest bootstrap, feed/search/author/comments). |
 | **[Amor5207/douyin-tv](https://github.com/Amor5207/douyin-tv)** | GPL-3.0 | UI/UX reference for 9:16 vertical short-video right-side slide-in comment drawer and TV D-Pad interactions. |
 | **[ygtec-org/douyin-tv](https://github.com/ygtec-org/douyin-tv)** | MIT | UI/UX and playback overlay reference for Android TV vertical short-video browsing. |
-| **[Kyant0/AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)** (`Copyright 2025 Kyant`) | Apache-2.0 | Minimal AGSL rounded-rectangle SDF edge refraction (`sdRoundedRect`, `gradSdRoundedRect`, `circleMap`) and directional specular rim highlight shader snippets adapted in `BiliGlassThemeTokens.kt` (`MinimalLiquidGlassAgsl`). |
-| **[NEORUAA/Glasmio](https://github.com/NEORUAA/Glasmio)** | Apache-2.0 | Dark/light translucent glass surface alpha ratios (`0.54f` / `0.64f`), subtle hairline stroke tokens, and ambient specular highlight hierarchy ideas (`GlassTokens.kt`, `HighlightStyle.kt`) referenced in `BiliGlassThemeTokens.kt` (`GlassOpticalTokens`). |
-| **[anilbeesetti/nextplayer](https://github.com/anilbeesetti/nextplayer)** (`Copyright Anil Beesetti and Next Player Contributors`) | GPL-3.0 | Dolby Vision RFC 6381 profile parsing (`dvhe`/`dvh1` Profile 5 vs. Profile 8 detection), `Display.HdrCapabilities` dynamic-range classification, and Media3 `DefaultTrackSelector` pre-filtering patterns adapted in `HdrCompatEngine.kt`. |
+| **[Kyant0/AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)** (`Copyright 2025 Kyant`) | Apache-2.0 (GPL-3.0 compatible) | Minimal AGSL rounded-rectangle SDF edge refraction (`sdRoundedRect`, `gradSdRoundedRect`, `circleMap`) and directional specular rim highlight shader snippets adapted in `app/src/main/java/blbl/cat3399/ui/theme/BiliGlassThemeTokens.kt` (`MinimalLiquidGlassAgsl`). |
+| **[NEORUAA/Glasmio](https://github.com/NEORUAA/Glasmio)** | Apache-2.0 (GPL-3.0 compatible) | Dark/light translucent glass surface alpha ratios (`0.54f` / `0.64f`), subtle hairline stroke tokens, and ambient specular highlight hierarchy ideas referenced in `app/src/main/java/blbl/cat3399/ui/theme/BiliGlassThemeTokens.kt` (`GlassOpticalTokens`). |
+| **[anilbeesetti/nextplayer](https://github.com/anilbeesetti/nextplayer)** (`Copyright Anil Beesetti and Next Player Contributors`) | GPL-3.0 | Dolby Vision RFC 6381 profile parsing (`dvhe`/`dvh1` Profile 5 vs. Profile 8 detection), `Display.HdrCapabilities` dynamic-range classification, and Media3 `DefaultTrackSelector` pre-filtering patterns adapted in `app/src/main/java/blbl/cat3399/player/hdr/HdrCompatEngine.kt`. |
 
 ---
 
@@ -26,14 +26,14 @@
 
 ### Media Playback & Native Audio Decoders
 | Component | Version | License |
-| :--- | :--- | :--- |
+|---|---|---|
 | **Jellyfin Media3 FFmpeg Decoder** (`org.jellyfin.media3:media3-ffmpeg-decoder`, bundling `libffmpegJNI.so` / FFmpeg) | `1.8.0+1` | **GPL-3.0** (FFmpeg / Jellyfin Media3 extension) |
-| **AndroidX Media3 ExoPlayer** (`media3-exoplayer`, `media3-exoplayer-hls`, `media3-ui`, `media3-datasource-okhttp`) | `1.8.1` | **Apache-2.0** |
+| **AndroidX Media3 ExoPlayer** (`media3-exoplayer`, `media3-exoplayer-hls`, `media3-ui`, `media3-effect`, `media3-datasource-okhttp`) | `1.8.1` | **Apache-2.0** |
 | **IjkPlayer** (`app/libs/ijkplayer-cmake-release.aar`, Java wrapper; native `libijkplayer.so` excluded from APK) | Bundled AAR | **LGPL-2.1+** |
 
 ### UI, Jetpack Compose & AndroidX
 | Component | Version | License |
-| :--- | :--- | :--- |
+|---|---|---|
 | **Jetpack Compose** (`compose-bom`, `compose.ui`, `compose.foundation`, `compose.animation`) | `2025.11.01` | **Apache-2.0** |
 | **AndroidX Activity Compose** (`androidx.activity:activity-compose`) | `1.10.1` | **Apache-2.0** |
 | **AndroidX Core / AppCompat / Lifecycle / RecyclerView / ViewPager2 / ConstraintLayout / SwipeRefreshLayout** | Various (`1.1.0`–`2.7.0`) | **Apache-2.0** |
@@ -41,7 +41,7 @@
 
 ### Networking, Serialization & Utilities
 | Component | Version | License |
-| :--- | :--- | :--- |
+|---|---|---|
 | **Kotlinx Coroutines Android** (`org.jetbrains.kotlinx:kotlinx-coroutines-android`) | `1.8.1` | **Apache-2.0** |
 | **Square OkHttp** (`com.squareup.okhttp3:okhttp`) | `4.12.0` | **Apache-2.0** |
 | **Google Brotli Decoder** (`org.brotli:dec`) | `0.1.2` | **MIT** |
@@ -50,14 +50,12 @@
 
 ### Testing
 | Component | Version | License |
-| :--- | :--- | :--- |
+|---|---|---|
 | **JUnit 4** (`junit:junit`) | `4.13.2` | **Eclipse Public License 1.0 (EPL-1.0)** |
 | **Kotlinx Coroutines Test** (`org.jetbrains.kotlinx:kotlinx-coroutines-test`) | `1.8.1` | **Apache-2.0** |
 
 ---
 
-## 3. License Compatibility & Compliance Note
+## 3. License Compatibility Note
 
-All third-party libraries and adapted code snippets bundled into the release APK are licensed under GPL-3.0-compatible licenses (GPL-3.0, LGPL-2.1+, Apache-2.0, MIT, BSD-3-Clause, and OFL-1.1 for font assets), with upstream copyright and attribution headers preserved in the corresponding source files (`BiliGlassThemeTokens.kt`, `HdrCompatEngine.kt`, etc.).
-
-In accordance with the **GNU General Public License v3.0**, the complete corresponding source code of **GlassTV** is made available at [https://github.com/hobert03/GlassTV](https://github.com/hobert03/GlassTV).
+All third-party libraries bundled into the release APK are licensed under GPL-3.0-compatible licenses (GPL-3.0, LGPL-2.1+, Apache-2.0, MIT, BSD-3-Clause, and OFL-1.1 for font assets). In accordance with the **GNU General Public License v3.0**, the complete corresponding source code of GlassTV is made available at [https://github.com/hobert03/GlassTV](https://github.com/hobert03/GlassTV).

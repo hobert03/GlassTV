@@ -332,7 +332,6 @@ private fun AerialMainRoot(
     onLanguageChanged: () -> Unit = {},
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    var lockedCoreMode by remember { mutableStateOf(AerialPrefs.getLockedCoreMode(context)) }
     val systemDark = isSystemInDarkTheme()
     var visualStyle by remember { mutableStateOf(AerialPrefs.getVisualStyle(context)) }
     var themeMode by remember { mutableStateOf(AerialPrefs.getThemeMode(context)) }
@@ -381,7 +380,7 @@ private fun AerialMainRoot(
     val showPlatformSwitcher = enabledOmniPlatforms.size > 1
     // Only show the platform picker on cold start when multiple platforms are enabled.
     var showPlatformPicker by remember {
-        mutableStateOf(lockedCoreMode == CoreMode.OMNI_CORE && enabledOmniPlatforms.size > 1)
+        mutableStateOf(enabledOmniPlatforms.size > 1)
     }
     var omniLoginTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var omniReady by remember { mutableStateOf(false) }
@@ -430,8 +429,7 @@ private fun AerialMainRoot(
         }
     }
 
-    LaunchedEffect(lockedCoreMode, showPlatformPicker, omniReady, enabledPlatforms) {
-        if (lockedCoreMode == null) return@LaunchedEffect
+    LaunchedEffect(showPlatformPicker, omniReady, enabledPlatforms) {
         val nativeTargets = buildList {
             if (AerialPrefs.PLATFORM_DOUYIN in enabledPlatforms) add("douyin")
             if (AerialPrefs.PLATFORM_HONGGUO in enabledPlatforms) add("hongguo")
@@ -443,7 +441,7 @@ private fun AerialMainRoot(
         }
     }
 
-    LaunchedEffect(lockedCoreMode, omniReady, omniAuthTick, enabledPlatforms) {
+    LaunchedEffect(omniReady, omniAuthTick, enabledPlatforms) {
         if (AerialPrefs.PLATFORM_YOUTUBE !in enabledPlatforms || !omniReady) return@LaunchedEffect
         val st = withContext(Dispatchers.IO) {
             runCatching { OmniCoreClient(context).getAuthStatus()["youtube"] }.getOrNull()
@@ -453,8 +451,8 @@ private fun AerialMainRoot(
 
     // Strict on-demand Go Core startup: ONLY start libmydouyin_core.so and WebView when YouTube is active & enabled.
     // Douyin (MyDvProvider) and Hongguo (GuoDuoProvider) are native and require ZERO Go Core memory.
-    LaunchedEffect(lockedCoreMode, activePlatform, showPlatformPicker, enabledPlatforms) {
-        if (lockedCoreMode == null || showPlatformPicker) return@LaunchedEffect
+    LaunchedEffect(activePlatform, showPlatformPicker, enabledPlatforms) {
+        if (showPlatformPicker) return@LaunchedEffect
         if (activePlatform != OmniPlatform.YouTube || AerialPrefs.PLATFORM_YOUTUBE !in enabledPlatforms) {
             return@LaunchedEffect
         }
@@ -476,8 +474,8 @@ private fun AerialMainRoot(
         omniStarting = false
     }
 
-    LaunchedEffect(lockedCoreMode, showPlatformPicker) {
-        if (lockedCoreMode == null || showPlatformPicker) return@LaunchedEffect
+    LaunchedEffect(showPlatformPicker) {
+        if (showPlatformPicker) return@LaunchedEffect
         val now = System.currentTimeMillis()
         val lastCheck = AerialPrefs.getLastUpdateCheckAtMs(context)
         if (!AerialMainActivity.autoUpdateCheckedThisSession &&
@@ -489,7 +487,7 @@ private fun AerialMainRoot(
     }
 
     LaunchedEffect(refreshKey, showPlatformPicker) {
-        if (lockedCoreMode == null || showPlatformPicker) return@LaunchedEffect
+        if (showPlatformPicker) return@LaunchedEffect
         runCatching { BiliApi.nav() }.onSuccess { json ->
             val data = json.optJSONObject("data")
             val isLogin = data?.optBoolean("isLogin", false) ?: BiliClient.cookies.hasSessData()
@@ -530,19 +528,6 @@ private fun AerialMainRoot(
         upSpaceLoading = false
     }
     CompositionLocalProvider(LocalBiliGlassVisualConfig provides visualConfig) {
-        if (lockedCoreMode == null) {
-            CoreLockOnboarding(
-                onLocked = { mode ->
-                    lockedCoreMode = mode
-                    enabledPlatforms = AerialPrefs.getEnabledPlatforms(context)
-                    val first = OmniPlatform.entries.firstOrNull { it.prefKey in enabledPlatforms } ?: OmniPlatform.Bili
-                    activePlatform = first
-                    AerialPrefs.setLastActivePlatform(context, first.prefKey)
-                    showPlatformPicker = (mode == CoreMode.OMNI_CORE && enabledPlatforms.size > 1)
-                },
-            )
-            return@CompositionLocalProvider
-        }
         // Deferred mounting: in picker state with multiple enabled platforms, do NOT compose HomeFeedPage or start any core.
         if (showPlatformPicker && showPlatformSwitcher) {
             val allPickerPlatforms = listOf(
@@ -586,7 +571,7 @@ private fun AerialMainRoot(
             }
             return@CompositionLocalProvider
         }
-        // When lockedCoreMode == CoreMode.BILI_ONLY, render the pure original BiliGlass UI with no external site entries.
+        // Render active platform UI according to the 4-choose-N enabled platforms configuration.
         TvOverlayHost(
             overlayVisible = updateOverlayOpen || upOverlayOpen || omniChannelOverlayOpen,
             onDismissOverlay = {
@@ -611,11 +596,21 @@ private fun AerialMainRoot(
                         if (ambientEnabled && !glassThemeStyle.isGapps) {
                             AmbientCoverBackdrop(coverUrl = focusedCover)
                         }
-                        // Main Content Canvas (full-bleed so content genuinely passes behind the floating capsule island)
+                        val isShortVideoCanvas =
+                            (activeTab == MainTab.Home && activePlatform == OmniPlatform.Douyin) ||
+                                activeTab == MainTab.Shorts
+                        // Main Content Canvas (full-bleed edge-to-edge for 9:16 short video canvas;
+                        // standard breathing inset for card grids & settings)
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(start = 24.dp, end = 22.dp, top = 16.dp, bottom = 14.dp),
+                                .then(
+                                    if (isShortVideoCanvas) {
+                                        Modifier
+                                    } else {
+                                        Modifier.padding(start = 24.dp, end = 22.dp, top = 16.dp, bottom = 14.dp)
+                                    },
+                                ),
                         ) {
                             Crossfade(
                                 targetState = activeTab,
@@ -787,7 +782,7 @@ private fun AerialMainRoot(
                                         },
                                         onOpenLogin = onOpenLogin,
                                         onLogout = onLogout,
-                                        isOmniCore = showPlatformSwitcher,
+                                        isOmniCore = enabledPlatforms.any { it != AerialPrefs.PLATFORM_BILIBILI },
                                         enabledPlatforms = enabledPlatforms,
                                         onEnabledPlatformsChanged = { next ->
                                             enabledPlatforms = next
@@ -821,22 +816,30 @@ private fun AerialMainRoot(
                         }
                     },
                     overlay = {
+                        val isShortVideoCanvas =
+                            (activeTab == MainTab.Home && activePlatform == OmniPlatform.Douyin) ||
+                                activeTab == MainTab.Shorts
+                        val railOuterWidth = if (isShortVideoCanvas) 92.dp else 114.dp
+                        val railStartPadding = if (isShortVideoCanvas) 10.dp else 18.dp
+                        val railVertPadding = if (isShortVideoCanvas) 12.dp else 16.dp
+                        val railInnerHorizPadding = if (isShortVideoCanvas) 6.dp else 8.dp
+                        val railItemWidth = if (isShortVideoCanvas) 68.dp else 78.dp
                         // Floating Liquid Glass / GM3 Expressive separated capsule navigation island
                         Column(
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .width(114.dp)
-                                .padding(start = 18.dp, top = 16.dp, bottom = 14.dp),
+                                .width(railOuterWidth)
+                                .padding(start = railStartPadding, top = railVertPadding, bottom = railVertPadding),
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             BiliGlassBackdropBox(
-                                corner = 30.dp,
+                                corner = if (isShortVideoCanvas) 26.dp else 30.dp,
                                 blurRadius = 24.dp,
                                 shadowElevation = 16.dp,
                             ) {
                                 Column(
-                                    modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = railInnerHorizPadding),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                 ) {
@@ -936,6 +939,7 @@ private fun AerialMainRoot(
                                         NavRailItem(
                                             tab = tab,
                                             selected = activeTab == tab,
+                                            itemWidth = railItemWidth,
                                             onClick = { activeTab = tab },
                                             modifier = Modifier
                                                 .then(if (activeTab == tab) Modifier.focusRequester(navRailFocusRequester) else Modifier)
@@ -1205,7 +1209,7 @@ private fun AerialMainRoot(
             },
         )
         val pendingMainLogin = omniLoginTarget
-        if (pendingMainLogin != null && lockedCoreMode == CoreMode.OMNI_CORE) {
+        if (pendingMainLogin != null) {
             OmniLoginDialog(
                 mode = pendingMainLogin.first,
                 modeLabel = pendingMainLogin.second,
@@ -1231,6 +1235,7 @@ private fun AerialMainRoot(
 private fun NavRailItem(
     tab: MainTab,
     selected: Boolean,
+    itemWidth: androidx.compose.ui.unit.Dp = 78.dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1265,7 +1270,7 @@ private fun NavRailItem(
 
     Column(
         modifier = modifier
-            .width(78.dp)
+            .width(itemWidth)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
